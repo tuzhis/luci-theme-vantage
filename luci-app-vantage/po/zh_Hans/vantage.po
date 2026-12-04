@@ -3362,8 +3362,20 @@ msgstr "直连 / 同出口"
 msgid "Domestic exit"
 msgstr "国内出口"
 
+msgid "Fallback"
+msgstr "已回退"
+
 msgid "Fallback: %s"
 msgstr "回退: %s"
+
+msgid "No active rule"
+msgstr "无启用规则"
+
+msgid "ProxyGuard"
+msgstr "ProxyGuard"
+
+msgid "Disabled"
+msgstr "已禁用"
 
 msgid "GitHub"
 msgstr "GitHub"

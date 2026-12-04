@@ -150,7 +150,7 @@ var UPNP_ROWS = 6;                    /* maps the tile lists before "+n more" */
 var UPNP_WAIT_MS = 2 * 1000;
 var PROXY_MS = 10 * 1000;
 var PROXY_WAIT_MS = 2 * 1000;
-var LUCI_PROXY_PAGES = [ [ 'admin', 'services', 'momo' ], [ 'admin', 'services', 'proxyguard' ], [ 'admin', 'services', 'passwall' ] ];
+var LUCI_PROXYGUARD = [ 'admin', 'services', 'proxyguard' ];
 /* Provider tiles (#129): tiles another package fills with data, never
    with markup or script. A provider is the ubus object vantage.tile.<id>
    (id: a-z, 1-7 letters) of that package, with one method, status, which
@@ -2810,11 +2810,11 @@ return view.extend({
 		/* the tiles' ResizeObserver lays out again when a tile changes
 		   size, so a poll lays out only when the tile set may change (the
 		   first one, wired or not, a WireGuard tunnel or none, ports or
-		   none, the provider tiles, UPnP's status or none, split routing); one that
+		   none, the provider tiles, UPnP's status or none); one that
 		   changes nothing measures nothing */
 		var extra = (this.m.extra || []).join(' ');
-		if (this.laidWired !== !!this.m.wired || this.laidWg !== !!this.m.wg || this.laidPorts !== !!this.m.portsTile || this.laidExtra !== extra || this.laidUpnp !== !!this.m.upnp || this.laidSplit !== !!this.m.split) {
-			this.laidWired = !!this.m.wired; this.laidWg = !!this.m.wg; this.laidPorts = !!this.m.portsTile; this.laidExtra = extra; this.laidUpnp = !!this.m.upnp; this.laidSplit = !!this.m.split;
+		if (this.laidWired !== !!this.m.wired || this.laidWg !== !!this.m.wg || this.laidPorts !== !!this.m.portsTile || this.laidExtra !== extra || this.laidUpnp !== !!this.m.upnp) {
+			this.laidWired = !!this.m.wired; this.laidWg = !!this.m.wg; this.laidPorts = !!this.m.portsTile; this.laidExtra = extra; this.laidUpnp = !!this.m.upnp;
 			this.scheduleLayout();
 		}
 	},
@@ -2857,13 +2857,13 @@ return view.extend({
 	buildTiles: function() {
 		var self = this;
 		this.tiles = {
-			hero: this.buildHero(), split: this.buildSplit(), chart: this.buildChart(), radios: this.buildRadios(), clients: this.buildClients(),
+			hero: this.buildHero(), chart: this.buildChart(), radios: this.buildRadios(), clients: this.buildClients(),
 			ports: this.buildPorts(),
 			upnp: this.buildUpnp(),
 			sys: this.buildSystem(), talk: this.buildTalkers(), ssids: this.buildSsids(), wg: this.buildWireguard()
 		};
 		this.tileNames = {
-			hero: _('Network path'), split: _('Split routing'), chart: _('Throughput', 'vantage'), radios: _('Radios'), clients: _('Clients'),
+			hero: _('Network path'), chart: _('Throughput', 'vantage'), radios: _('Radios'), clients: _('Clients'),
 			ports: _('Ports'),
 			upnp: _('UPnP'),
 			sys: _('System'), talk: _('Top talkers', 'vantage'), ssids: _('Wireless networks', 'vantage'), wg: _('WireGuard')
@@ -2884,9 +2884,9 @@ return view.extend({
 	   the WireGuard tile (a tunnel was seen); ports: with the Ports tile
 	   (two ports were); extra: with these provider tiles; upnp: with the
 	   UPnP tile (LuCI's UPnP status answered) */
-	layoutFor: function(tier, wired, wg, ports, extra, upnp, split) {
+	layoutFor: function(tier, wired, wg, ports, extra, upnp) {
 		var k = layout.key(tier, wired);
-		return layout.normalize(this.layouts[k] || null, tier, wired, wg, ports, extra, upnp, split);
+		return layout.normalize(this.layouts[k] || null, tier, wired, wg, ports, extra, upnp);
 	},
 
 	scheduleLayout: function() {
@@ -2902,8 +2902,8 @@ return view.extend({
 		var self = this, grid = this.el.grid, tiles = this.tiles;
 		var width = grid.clientWidth;
 		if (!width || !this.m) return;
-		var tier = layout.tier(width), cols = layout.cols(tier), wired = !!this.m.wired, wg = !!this.m.wg, ports = !!this.m.portsTile, extra = this.m.extra, upnp = !!this.m.upnp, split = !!this.m.split;
-		var list = this.drag ? this.drag.list : this.layoutFor(tier, wired, wg, ports, extra, upnp, split);
+		var tier = layout.tier(width), cols = layout.cols(tier), wired = !!this.m.wired, wg = !!this.m.wg, ports = !!this.m.portsTile, extra = this.m.extra, upnp = !!this.m.upnp;
+		var list = this.drag ? this.drag.list : this.layoutFor(tier, wired, wg, ports, extra, upnp);
 		var gap = parseFloat(window.getComputedStyle(grid).getPropertyValue('--vt-gap')) || 14;
 		var shown = list.filter(function(e) { return !e.hide; });
 		var on = Object.create(null);
@@ -2959,7 +2959,7 @@ return view.extend({
 			ghost.style.setProperty('--y', g.top.toFixed(1) + 'px');
 			ghost.style.height = g.h.toFixed(1) + 'px';
 		}
-		this.lay = { tier: tier, cols: cols, wired: wired, wg: wg, ports: ports, extra: extra, upnp: upnp, split: split, list: list, rects: p.rects, gap: gap, width: width };
+		this.lay = { tier: tier, cols: cols, wired: wired, wg: wg, ports: ports, extra: extra, upnp: upnp, list: list, rects: p.rects, gap: gap, width: width };
 
 		/* reading and tab order follow the layout; not while dragging,
 		   moving the dragged tile would end the drag */
@@ -2984,7 +2984,7 @@ return view.extend({
 		var l = this.lay;
 		if (!l) return;
 		var k = layout.key(l.tier, l.wired);
-		if (layout.same(list, layout.defaults(l.tier, l.wired, l.wg, l.ports, l.extra, l.upnp, l.split))) this.clearLayout(k);
+		if (layout.same(list, layout.defaults(l.tier, l.wired, l.wg, l.ports, l.extra, l.upnp))) this.clearLayout(k);
 		else this.layouts[k] = layout.compact(this.keepAbsent(list, this.layouts[k]));
 		writeLayouts(this.layouts);
 		this.viewChanged(layout.option(k));
@@ -3681,18 +3681,28 @@ return view.extend({
 	/* ------------------------------------------------------------- hero */
 
 	buildHero: function() {
-		var el = this.el;
+		var self = this, el = this.el;
 		el.path = E('div', { 'class': 'vt-path' });
 		el.wires = svgRoot('vt-wires', '0 0 10 10');
 		/* the flowing dots: small elements moved with transform */
 		el.flows = E('div', { 'class': 'vt-flows', 'aria-hidden': 'true' });
 		el.path.appendChild(el.wires);
 		el.path.appendChild(el.flows);
+		el.heroSplit = E('div', {
+			'class': 'vt-split vt-hero-split',
+			'hidden': true,
+			'click': function(ev) {
+				var t = ev.target && ev.target.closest ? ev.target.closest('[data-split-target]') : null;
+				var tgt = t && t.getAttribute('data-split-target');
+				if (tgt) self.triggerSplitCheck(tgt);
+			}
+		});
 		this.wireMap = Object.create(null);
 		this.hero = null;
 		var tile = this.foldable('hero', E('section', { 'class': 'vt-tile vt-hero', 'aria-label': _('Network path') }, [
 			tileHead('pulse', _('Network path'), [ this.foldButton('hero', _('Show or hide the network path')) ]),
-			el.path
+			el.path,
+			el.heroSplit
 		]));
 		/* packets or stars behind the path, moved by the uplink's rate */
 		this.backdrop = backdrop.mount(tile, el.path, lowPower() ? 'none' : this.backdropStyle, { external: true, unfocused: movesUnfocused });
@@ -5900,37 +5910,21 @@ return view.extend({
 		if (btn) btn.focus();
 	},
 
-	/* ---------------------------------------------------- split routing */
-
-	buildSplit: function() {
-		var self = this, el = this.el;
-		el.splitBadge = E('span', { 'class': 'vt-split-head-badge' });
-		el.splitRefresh = E('button', {
-			'type': 'button',
-			'class': 'vt-btn vt-split-btn',
-			'click': function() { self.triggerSplitCheck('all'); }
-		}, [ _('Recheck') ]);
-		var link = '';
-		for (var i = 0; i < LUCI_PROXY_PAGES.length && !link; i++) {
-			if (hasPage(LUCI_PROXY_PAGES[i])) link = pageLink(LUCI_PROXY_PAGES[i], _('Settings'));
-		}
-		el.split = E('div', {
-			'class': 'vt-split',
-			'click': function(ev) {
-				var t = ev.target && ev.target.closest ? ev.target.closest('[data-split-target]') : null;
-				var tgt = t && t.getAttribute('data-split-target');
-				if (tgt) self.triggerSplitCheck(tgt);
-			}
-		});
-		return E('section', { 'class': 'vt-tile vt-split-tile', 'aria-label': _('Split routing') }, [
-			tileHead('globe', _('Split routing'), [ el.splitBadge, el.splitRefresh, link ]),
-			el.split
-		]);
-	},
+	/* ---------------------------------------------------- egress / proxyguard inside hero */
 
 	paintSplit: function() {
-		if (!this.m || !this.m.split) return;
-		var s = this.st.split, busy = this.st.splitBusy, el = this.el;
+		var el = this.el;
+		if (!el.heroSplit) return;
+		var show = !!(this.m && this.m.split);
+		el.heroSplit.hidden = !show;
+		if (this.heroSplitShown !== show) {
+			this.heroSplitShown = show;
+			if (this.held) delete this.held.hero;
+			this.scheduleLayout();
+		}
+		if (!show) return;
+
+		var self = this, s = this.st.split, busy = this.st.splitBusy;
 		var checks = s && s.checks ? s.checks : null;
 		var cn = checks && checks.cn, ov = checks && checks.overseas, probes = checks && checks.probes;
 
@@ -5942,11 +5936,6 @@ return view.extend({
 			else if (checks.split === 'same') { badgeText = _('Direct / Same IP'); badgeTone = 'warn'; }
 			else if (checks.split === 'partial') { badgeText = _('Partial reachability'); badgeTone = 'warn'; }
 			else { badgeText = _('Check failed'); badgeTone = 'err'; }
-		}
-		patch(el.splitBadge, [ pill(badgeText, badgeTone) ]);
-		if (el.splitRefresh) {
-			el.splitRefresh.disabled = !!busy;
-			txt(el.splitRefresh, busy === 'all' ? _('Checking…') : _('Recheck'));
 		}
 
 		function probeTone(p) {
@@ -6009,39 +5998,55 @@ return view.extend({
 			]);
 		});
 
-		var footItems = [];
-		if (s && s.engine && s.engine !== 'none') {
-			var engLabel = s.engine === 'momo' ? 'Momo' : s.engine === 'passwall' ? 'Passwall' : s.engine;
-			footItems.push(E('span', { 'class': 'vt-split-eng' }, [
-				E('span', { 'class': 'vt-status' + (s.engine_up ? '' : ' vt-status-err') }),
-				E('span', {}, [ engLabel ])
+		var pg = s && s.proxyguard;
+		var pgItems = [];
+		if (pg && pg.present) {
+			pgItems.push(E('span', { 'class': 'vt-split-eng' }, [
+				E('span', { 'class': 'vt-status' + (pg.running ? '' : ' vt-status-err') }),
+				E('span', {}, [ 'ProxyGuard' ])
 			]));
+			if (Array.isArray(s.selectors) && s.selectors.length) {
+				s.selectors.forEach(function(sel) {
+					var tone = sel.mode === 'target' ? 'ok' : sel.mode === 'fallback' ? 'warn' : 'muted';
+					var nowStr = sel.now || fmt.DASH;
+					var label = sel.mode === 'fallback'
+						? (sel.name || sel.selector) + ': ' + nowStr + ' (' + _('Fallback') + ')'
+						: (sel.name || sel.selector) + ': ' + nowStr;
+					var tip = [ sel.selector, sel.target ? _('Target: %s').format(sel.target) : '', sel.fallback ? _('Fallback: %s').format(sel.fallback) : '' ].filter(Boolean).join(' · ');
+					pgItems.push(pill(label, tone, tip));
+				});
+			} else {
+				pgItems.push(E('span', { 'class': 'vt-hint' }, [ pg.enabled ? _('No active rule') : _('Disabled') ]));
+			}
 		}
-		if (s && Array.isArray(s.selectors)) {
-			s.selectors.forEach(function(sel) {
-				var tone = sel.mode === 'target' ? 'ok' : sel.mode === 'fallback' ? 'warn' : 'muted';
-				var label = (sel.name || sel.selector) + ': ' + (sel.now || fmt.DASH);
-				var tip = [ sel.selector, sel.target ? _('Target: %s').format(sel.target) : '', sel.fallback ? _('Fallback: %s').format(sel.fallback) : '' ].filter(Boolean).join(' · ');
-				footItems.push(pill(label, tone, tip));
-			});
-		}
-		var ageText = checks && checks.at ? _('Checked %s').format(fmt.ago((checks.age_s || 0) * 1000)) : _('Click any item to check');
 
-		patch(el.split, [
+		var ageText = checks && checks.at ? _('Checked %s').format(fmt.ago((checks.age_s || 0) * 1000)) : _('Click any item to check');
+		var pgLink = hasPage(LUCI_PROXYGUARD) ? pageLink(LUCI_PROXYGUARD, _('ProxyGuard')) : '';
+
+		patch(el.heroSplit, [
 			E('div', { 'class': 'vt-split-grid' }, [
 				ipCard('cn', _('Domestic exit'), 'CN', cn),
 				ipCard('overseas', _('Overseas exit'), ovBadge || 'PROXY', ov),
 				E('div', { 'class': 'vt-split-card vt-split-probes-card' }, [
 					E('div', { 'class': 'vt-split-card-top' }, [
 						E('span', { 'class': 'vt-label' }, [ _('Connectivity') ]),
-						E('span', { 'class': 'vt-hint' }, [ _('Click to recheck') ])
+						pill(badgeText, badgeTone)
 					]),
 					E('div', { 'class': 'vt-split-probes' }, probeNodes)
 				])
 			]),
 			E('div', { 'class': 'vt-split-foot' }, [
-				E('div', { 'class': 'vt-split-selectors' }, footItems),
-				E('span', { 'class': 'vt-hint vt-tn' }, [ ageText ])
+				E('div', { 'class': 'vt-split-selectors' }, pgItems),
+				E('div', { 'class': 'vt-split-actions' }, [
+					E('span', { 'class': 'vt-hint vt-tn' }, [ ageText ]),
+					pgLink,
+					E('button', {
+						'type': 'button',
+						'class': 'vt-btn vt-split-btn',
+						'disabled': busy ? 'disabled' : null,
+						'click': function() { self.triggerSplitCheck('all'); }
+					}, [ busy === 'all' ? _('Checking…') : _('Recheck') ])
+				])
 			])
 		]);
 	},

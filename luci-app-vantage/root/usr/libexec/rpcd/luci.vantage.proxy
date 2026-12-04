@@ -1,6 +1,6 @@
 #!/usr/bin/ucode -S
-// luci-app-vantage: split routing status, proxy selectors, and Passwall-style
-// connectivity checks (domestic IP, overseas IP + geo, Baidu/Google/GitHub).
+// luci-app-vantage: split exit IP, Passwall-style connectivity checks
+// (Baidu / Google / GitHub), and generic ProxyGuard rule switching state.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { stdin, open, popen, access, lstat, mkdir, chmod, readfile, writefile, rename } from 'fs';
@@ -12,7 +12,6 @@ const LOCK_FILE = DIR + '/lock';
 const CACHE_FILE = DIR + '/cache.json';
 const CACHE_TMP = DIR + '/cache.json.tmp';
 const CURL_CFG = DIR + '/clash.curl';
-const MOMO_CFG = '/etc/momo/run/config.json';
 const CURL = '/usr/bin/curl';
 
 const CACHE_MAX = 65536;
@@ -23,11 +22,6 @@ const RE_IPV4 = /^([0-9]{1,3}\.){3}[0-9]{1,3}$/;
 const RE_IPV6 = /^[0-9a-fA-F:]{3,45}$/;
 const RE_CLASH_LOCAL = /^http:\/\/(127\.0\.0\.1|localhost):([0-9]{1,5})$/;
 const RE_PORT = /^[0-9]{1,5}$/;
-
-function now_ms() {
-	let t = clock(true);
-	return t[0] * 1000 + int(t[1] / 1000000);
-}
 
 function dir_ok() {
 	let st = lstat(DIR);
@@ -47,7 +41,6 @@ function safe_json(str) {
 	if (substr(t, 0, 1) != '{' || substr(t, -1) != '}')
 		return null;
 	let ok = true, res = null;
-	// ucode json() throws on invalid JSON
 	try {
 		res = json(t);
 	} catch (e) {
@@ -100,16 +93,6 @@ function read_pipe(p, limit) {
 	return out;
 }
 
-function parse_clash_listen(listen) {
-	if (type(listen) != 'string')
-		return null;
-	let m = match(trim(listen), /^(127\.0\.0\.1|localhost|0\.0\.0\.0|):([0-9]{1,5})$/);
-	if (!m)
-		return null;
-	let port = int(m[2]);
-	return (port >= 1 && port <= 65535) ? 'http://127.0.0.1:' + port : null;
-}
-
 function validate_clash_url(u) {
 	if (type(u) != 'string')
 		return null;
@@ -131,22 +114,13 @@ function service_running(svcs, name) {
 	return false;
 }
 
-function read_engine_state() {
+function read_proxyguard_state() {
 	let ctx = cursor();
-	let has_momo = false, momo_en = false, momo_rproxy = false, momo_secret = null;
-	let has_pg = false, pg_en = false, pg_url = null, pg_secret = null, pg_rules = [];
-	let has_pw = false, pw_en = false, pw_local = true, socks_arg = '';
-
-	if (ctx.load('momo')) {
-		has_momo = true;
-		momo_en = ctx.get('momo', 'config', 'enabled') == '1';
-		momo_rproxy = ctx.get('momo', 'proxy', 'router_proxy') == '1';
-		momo_secret = ctx.get('momo', 'mixin', 'external_control_api_secret');
-	}
+	let pg_present = false, pg_enabled = false, pg_url = null, pg_secret = null, pg_rules = [];
+	let socks_arg = '';
 
 	if (ctx.load('proxyguard')) {
-		has_pg = true;
-		pg_en = ctx.get('proxyguard', 'config', 'enabled') == '1';
+		pg_enabled = ctx.get('proxyguard', 'config', 'enabled') == '1';
 		pg_url = validate_clash_url(ctx.get('proxyguard', 'clash', 'api_url'));
 		pg_secret = ctx.get('proxyguard', 'clash', 'secret');
 		ctx.foreach('proxyguard', 'rule', function(s) {
@@ -159,124 +133,77 @@ function read_engine_state() {
 				});
 			}
 		});
+		pg_present = pg_enabled || pg_url != null || length(pg_rules) > 0;
 	}
 
+	// Optional Passwall local SOCKS compatibility when localhost_proxy=0
 	if (ctx.load('passwall')) {
-		has_pw = true;
-		let g_en = ctx.get('passwall', '@global[0]', 'enabled');
-		if (g_en != null) {
-			pw_en = g_en == '1';
-			pw_local = ctx.get('passwall', '@global[0]', 'localhost_proxy') != '0';
-			if (pw_en && !pw_local) {
-				let sp = ctx.get('passwall', '@socks[0]', 'port');
-				if (type(sp) == 'string' && match(sp, RE_PORT)) {
-					let pn = int(sp);
-					if (pn >= 1 && pn <= 65535)
-						socks_arg = ' -x socks5h://127.0.0.1:' + pn;
-				}
+		let pw_en = ctx.get('passwall', '@global[0]', 'enabled') == '1';
+		let pw_local = ctx.get('passwall', '@global[0]', 'localhost_proxy') != '0';
+		if (pw_en && !pw_local) {
+			let sp = ctx.get('passwall', '@socks[0]', 'port');
+			if (type(sp) == 'string' && match(sp, RE_PORT)) {
+				let pn = int(sp);
+				if (pn >= 1 && pn <= 65535)
+					socks_arg = ' -x socks5h://127.0.0.1:' + pn;
 			}
 		}
 	}
 
 	let ub = connect();
 	let svcs = ub ? ub.call('service', 'list') : null;
-	let momo_up = service_running(svcs, 'momo');
 	let pg_up = service_running(svcs, 'proxyguard');
-	let pw_up = service_running(svcs, 'passwall');
-
-	let clash_url = pg_url;
-	let clash_secret = (type(pg_secret) == 'string' && length(pg_secret) > 0) ? pg_secret : momo_secret;
-
-	if (has_momo && (!clash_url || type(clash_secret) != 'string' || !length(clash_secret))) {
-		let mcfg = safe_json(readfile(MOMO_CFG, 262144));
-		let api = mcfg?.experimental?.clash_api;
-		if (type(api) == 'object') {
-			if (!clash_url)
-				clash_url = parse_clash_listen(api.external_controller);
-			if ((type(clash_secret) != 'string' || !length(clash_secret)) && type(api.secret) == 'string' && length(api.secret) > 0)
-				clash_secret = api.secret;
-		}
-	}
-
-	let engine = 'none';
-	let engine_up = false;
-	if (momo_en || momo_up) {
-		engine = 'momo';
-		engine_up = momo_up;
-	} else if (pw_en || pw_up) {
-		engine = 'passwall';
-		engine_up = pw_up;
-	} else if (has_momo) {
-		engine = 'momo';
-	} else if (has_pw) {
-		engine = 'passwall';
-	}
 
 	let selectors = [];
-	if (clash_url && access(CURL, 'x') && dir_ok()) {
+	if (pg_present && pg_url && access(CURL, 'x') && dir_ok()) {
 		let hdr_cfg = '';
-		if (type(clash_secret) == 'string' && length(clash_secret) > 0) {
-			let clean_secret = replace(replace(replace(clash_secret, '\r', ''), '\n', ''), '"', '\\"');
+		if (type(pg_secret) == 'string' && length(pg_secret) > 0) {
+			let clean_secret = replace(replace(replace(pg_secret, '\r', ''), '\n', ''), '"', '\\"');
 			if (writefile(CURL_CFG, '-H "Authorization: Bearer ' + clean_secret + '"\n')) {
 				chmod(CURL_CFG, 0600);
 				hdr_cfg = ' -K ' + sh_quote(CURL_CFG);
 			}
 		}
-		let p = popen(CURL + ' -s -m 1' + hdr_cfg + ' ' + sh_quote(clash_url + '/proxies'), 'r');
+		let p = popen(CURL + ' -s -m 1' + hdr_cfg + ' ' + sh_quote(pg_url + '/proxies'), 'r');
 		if (p) {
 			let body = read_pipe(p, 262144);
 			let rc = p.close();
 			let data = (rc === 0) ? safe_json(body) : null;
 			let proxies = (type(data?.proxies) == 'object') ? data.proxies : null;
 			if (proxies) {
-				if (length(pg_rules) > 0) {
-					for (let r in pg_rules) {
-						let entry = proxies[r.selector];
-						let now = (type(entry?.now) == 'string') ? entry.now : null;
-						let mode = 'other';
-						if (now != null) {
-							if (r.target != '' && now == r.target)
-								mode = 'target';
-							else if (r.fallback != '' && now == r.fallback)
-								mode = 'fallback';
-						}
-						push(selectors, {
-							name: r.name,
-							selector: r.selector,
-							now: now,
-							target: r.target,
-							fallback: r.fallback,
-							mode: mode
-						});
+				for (let r in pg_rules) {
+					let entry = proxies[r.selector];
+					let now = (type(entry?.now) == 'string') ? entry.now : null;
+					let mode = 'other';
+					if (now != null) {
+						if (r.target != '' && now == r.target)
+							mode = 'target';
+						else if (r.fallback != '' && now == r.fallback)
+							mode = 'fallback';
 					}
-				} else {
-					for (let k in keys(proxies)) {
-						let entry = proxies[k];
-						if (entry?.type == 'Selector' && type(entry.now) == 'string' && length(selectors) < 4) {
-							push(selectors, {
-								name: k,
-								selector: k,
-								now: entry.now,
-								target: '',
-								fallback: '',
-								mode: 'other'
-							});
-						}
-					}
+					push(selectors, {
+						name: r.name,
+						selector: r.selector,
+						now: now,
+						target: r.target,
+						fallback: r.fallback,
+						mode: mode
+					});
 				}
 			}
 		}
 	}
 
-	let available = has_momo || has_pg || has_pw || length(selectors) > 0;
+	let has_curl = access(CURL, 'x');
 
 	return {
-		available: available,
-		has_curl: access(CURL, 'x'),
-		engine: engine,
-		engine_up: engine_up,
-		router_proxy: momo_rproxy || (pw_en && !pw_local),
-		proxyguard_up: pg_up,
+		available: has_curl || pg_present,
+		has_curl: has_curl,
+		proxyguard: {
+			present: pg_present,
+			enabled: pg_enabled,
+			running: pg_up
+		},
 		selectors: selectors,
 		_socks_arg: socks_arg
 	};
@@ -362,7 +289,6 @@ function run_checks(target, st) {
 	let do_gg = (target == 'all' || target == 'google');
 	let do_gh = (target == 'all' || target == 'github');
 
-	// Launch selected curl probes concurrently so check('all') finishes quickly
 	let h_cn = do_cn ? popen(CURL + " -4 -s -m 5 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' http://myip.ipip.net", 'r') : null;
 	let h_ov_ip = do_ov ? popen(CURL + " -4 -s -m 6" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://api.ipify.org", 'r') : null;
 	let h_ov_cf = do_ov ? popen(CURL + " -4 -s -m 6" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://www.cloudflare.com/cdn-cgi/trace", 'r') : null;
@@ -445,7 +371,6 @@ function run_checks(target, st) {
 		let use_ip = ip4 || (cf && cf.ip && (match(cf.ip, RE_IPV4) || match(cf.ip, RE_IPV6)) ? cf.ip : null);
 		if (use_ip) {
 			let geo = null, cc = cf ? cf.loc : null, isp = null;
-			// Safe strict IP validated by RE_IPV4 / RE_IPV6
 			if (match(use_ip, RE_IPV4) || match(use_ip, RE_IPV6)) {
 				let hg = popen(CURL + " -4 -s -m 3 'http://ip-api.com/json/" + use_ip + "?fields=status,country,countryCode,regionName,city,isp&lang=zh-CN'", 'r');
 				if (hg) {
@@ -513,10 +438,7 @@ function run_checks(target, st) {
 		busy: false,
 		available: st.available,
 		has_curl: st.has_curl,
-		engine: st.engine,
-		engine_up: st.engine_up,
-		router_proxy: st.router_proxy,
-		proxyguard_up: st.proxyguard_up,
+		proxyguard: st.proxyguard,
 		selectors: st.selectors,
 		checks: cached
 	};
@@ -530,7 +452,7 @@ function read_stdin_args() {
 if (ARGV[0] == 'list') {
 	print('{ "status": {}, "check": { "target": "str" } }\n');
 } else if (ARGV[0] == 'call' && ARGV[1] == 'status') {
-	let st = read_engine_state();
+	let st = read_proxyguard_state();
 	let checking = false;
 	if (dir_ok()) {
 		let lock = open(LOCK_FILE, 'a', 0600);
@@ -543,10 +465,7 @@ if (ARGV[0] == 'list') {
 		v: 1,
 		available: st.available,
 		has_curl: st.has_curl,
-		engine: st.engine,
-		engine_up: st.engine_up,
-		router_proxy: st.router_proxy,
-		proxyguard_up: st.proxyguard_up,
+		proxyguard: st.proxyguard,
 		selectors: st.selectors,
 		checking: checking,
 		checks: read_cache()
@@ -557,7 +476,7 @@ if (ARGV[0] == 'list') {
 	if (index(ALLOWED_TARGETS, target) < 0) {
 		print(sprintf('%J', { v: 1, error: 'bad_target' }), '\n');
 	} else {
-		let st = read_engine_state();
+		let st = read_proxyguard_state();
 		print(sprintf('%J', run_checks(target, st)), '\n');
 	}
 }

@@ -3238,7 +3238,19 @@ msgstr ""
 msgid "Domestic exit"
 msgstr ""
 
+msgid "Fallback"
+msgstr ""
+
 msgid "Fallback: %s"
+msgstr ""
+
+msgid "No active rule"
+msgstr ""
+
+msgid "ProxyGuard"
+msgstr ""
+
+msgid "Disabled"
 msgstr ""
 
 msgid "GitHub"
