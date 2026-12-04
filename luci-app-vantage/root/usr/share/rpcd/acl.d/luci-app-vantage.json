@@ -14,6 +14,7 @@
 				"luci": [ "getSwconfigPortState" ],
 				"luci.vantage": [ "routes", "stations", "survey", "thermal", "wired", "wireless" ],
 				"luci.vantage.ports": [ "counters" ],
+				"luci.vantage.proxy": [ "status", "check" ],
 				"iwinfo": [ "assoclist", "info" ],
 				"hostapd.*": [ "get_clients", "get_status" ],
 				"umdns": [ "hosts" ],

@@ -148,6 +148,9 @@ var UPNP_ROWS = 6;                    /* maps the tile lists before "+n more" */
 /* how long a poll waits for it (askUpnp), as for a switch chip's
    counters: a slow answer holds up no poll, and is the next one's */
 var UPNP_WAIT_MS = 2 * 1000;
+var PROXY_MS = 10 * 1000;
+var PROXY_WAIT_MS = 2 * 1000;
+var LUCI_PROXY_PAGES = [ [ 'admin', 'services', 'momo' ], [ 'admin', 'services', 'proxyguard' ], [ 'admin', 'services', 'passwall' ] ];
 /* Provider tiles (#129): tiles another package fills with data, never
    with markup or script. A provider is the ubus object vantage.tile.<id>
    (id: a-z, 1-7 letters) of that package, with one method, status, which
@@ -230,6 +233,8 @@ var callWireguard = rpc.declare({ object: 'luci.wireguard', method: 'getWgInstan
    slow answer would hold back every other reply of the poll. A failed
    call is rejected: {} would read as no maps */
 var callUpnp = rpc.declare({ object: 'luci.upnp', method: 'get_status', expect: { '': {} }, reject: true, nobatch: true });
+var callProxyStatus = rpc.declare({ object: 'luci.vantage.proxy', method: 'status', expect: { '': {} }, reject: true, nobatch: true });
+var callProxyCheck = rpc.declare({ object: 'luci.vantage.proxy', method: 'check', params: [ 'target' ], expect: { '': {} }, reject: true, nobatch: true });
 /* LuCI's own (its switch page's): link and speed of a switch's ports, in
    result. The whole reply, and a failed call rejected: a default [] would
    read as every port down */
@@ -1491,6 +1496,56 @@ return view.extend({
 		});
 	},
 
+	askSplit: function() {
+		var self = this, now = Date.now(), w = this.splitWait;
+		if (this.splitOff) return Promise.resolve(null);
+		if (this.splitCall || (w && now >= w.from && now < w.until)) return Promise.resolve(this.splitLast || null);
+		var asked = now;
+		var call = this.splitCall = callProxyStatus().then(function(v) {
+			return { reply: v && typeof v === 'object' && !Array.isArray(v) ? v : null };
+		}, function(e) {
+			return { absent: WG_ABSENT.test(String(e && e.message)) };
+		}).then(function(a) {
+			var at = Date.now(), took = at - asked, last = self.splitLast;
+			self.splitCall = null;
+			if (a.absent && !self.splitAnswered) { self.splitOff = true; return null; }
+			if (a.reply) self.splitAnswered = true;
+			self.splitLast = a.reply ? { reply: a.reply, at: at } : !a.absent && last && last.reply && at - last.at < WG_RETRY_MS ? last : { reply: null, at: at };
+			var wait = a.absent ? WG_RETRY_MS : Math.max(slowWait(took, UPNP_SLOW_MS), a.reply ? PROXY_MS : 0);
+			self.splitWait = wait ? { from: at, until: at + wait } : null;
+			return self.splitLast;
+		});
+		return new Promise(function(resolve) {
+			var timer = setTimeout(function() { resolve(self.splitLast || null); }, PROXY_WAIT_MS);
+			call.then(function(v) { clearTimeout(timer); resolve(v); });
+		});
+	},
+
+	triggerSplitCheck: function(target) {
+		var self = this, tgt = target || 'all';
+		if (this.splitCheckCall || this.splitOff) return Promise.resolve(null);
+		this.st.splitBusy = tgt;
+		if (this.m && this.m.split) this.paintSplit();
+		this.splitCheckCall = callProxyCheck(tgt).then(function(v) {
+			self.splitCheckCall = null;
+			self.st.splitBusy = null;
+			if (v && typeof v === 'object' && !Array.isArray(v) && !v.error) {
+				var merged = Object.assign({}, self.st.split || {}, v);
+				self.st.split = merged;
+				self.splitLast = { reply: merged, at: Date.now() };
+				if (merged.available) self.st.splitSeen = true;
+			}
+			if (self.m && self.m.split) self.paintSplit();
+			return v;
+		}, function() {
+			self.splitCheckCall = null;
+			self.st.splitBusy = null;
+			if (self.m && self.m.split) self.paintSplit();
+			return null;
+		});
+		return this.splitCheckCall;
+	},
+
 	/* The provider tiles' answers for a slow poll: { id: { data, at,
 	   failed } }, each model.tile's reading of the last answer (null for
 	   one it cannot read; at: when it came in, 0 before one). The answer
@@ -1628,6 +1683,8 @@ return view.extend({
 		var tunnels = slow ? this.askWireguard() : Promise.resolve(this.wgLast || null);
 		/* and LuCI's UPnP status (askUpnp), likewise */
 		var mapped = slow ? this.askUpnp() : Promise.resolve(this.upnpLast || null);
+		/* and split routing / connectivity status (askSplit) */
+		var splitting = slow ? this.askSplit() : Promise.resolve(this.splitLast || null);
 		/* and so do the provider tiles (askTiles): their last answers between slow polls */
 		var provided = slow ? this.askTiles() : Promise.resolve(this.tileAnswers());
 		var traffic = this.takeTraffic(slow);
@@ -1804,9 +1861,9 @@ return view.extend({
 					/* no answer (an older plugin, a lookup not sent, a failed call)
 					   keeps the last one: no tunnel blinking off */
 					routes: r[8] && Array.isArray(r[8].routes) ? (self.kernelRoutes = r[8].routes) : (self.kernelRoutes || null),
-					collector: null, wg: null, upnp: null, provided: null, traffic: traffic,
+					collector: null, wg: null, upnp: null, split: null, provided: null, traffic: traffic,
 					assoc: assoc, hapd: hapd, hapdStatus: hapdStatus, iwinfo: iwinfo, survey: survey, at: Date.now(), started: started };
-				return Promise.all([ collected, tunnels, provided, counted, mapped ]).then(function(x) { raw.collector = self.collectorAnswer(); raw.wg = x[1]; raw.provided = x[2]; raw.hw = x[3]; raw.upnp = x[4]; return raw; });
+				return Promise.all([ collected, tunnels, provided, counted, mapped, splitting ]).then(function(x) { raw.collector = self.collectorAnswer(); raw.wg = x[1]; raw.provided = x[2]; raw.hw = x[3]; raw.upnp = x[4]; raw.split = x[5]; return raw; });
 			});
 		});
 	},
@@ -1846,6 +1903,7 @@ return view.extend({
 			wireless: null,
 			wg: [], wgSeen: false, wgPrev: null, wgRates: Object.create(null),
 			upnp: null, upnpSeen: false,
+			split: null, splitSeen: false, splitBusy: null,
 			portsSeen: false,
 			traffic: null, trafficRates: null, trafficPrev: null, trafficSeen: 0, trafficNew: 0, trafficAt: null,
 			ext: Object.create(null),
@@ -1924,6 +1982,7 @@ return view.extend({
 		this.noteTunnels(m, raw.wg, now);
 		this.notePorts(m);
 		this.noteUpnp(m, raw.upnp);
+		this.noteSplit(m, raw.split);
 		this.noteTiles(m, raw.provided, now);
 		if (m.device.memory) series.push(st.hist.mem, [ at, m.device.memory.usedPct ], WINDOW_MS, HIST_MAX);
 
@@ -2134,6 +2193,19 @@ return view.extend({
 		st.upnp = r ? { maps: r.maps, more: r.more, at: u.at } : null;
 		if (r) st.upnpSeen = true;
 		m.upnp = st.upnpSeen === true;
+	},
+
+	noteSplit: function(m, s) {
+		var st = this.st, r = s && s.reply && typeof s.reply === 'object' ? s.reply : null;
+		if (r && r.available) {
+			st.split = r;
+			st.splitSeen = true;
+			if ((!r.checks || r.checks.stale) && !this.splitAutoChecked && !this.splitCheckCall && !r.checking && r.has_curl) {
+				this.splitAutoChecked = true;
+				this.triggerSplitCheck('all');
+			}
+		}
+		m.split = st.splitSeen === true;
 	},
 
 	/* The named devices in neither list (the model's offline), with what
@@ -2534,6 +2606,7 @@ return view.extend({
 		this.markOffline(m, raw, null);
 		this.notePorts(m);
 		m.upnp = st.upnpSeen === true;
+		m.split = st.splitSeen === true;
 		/* the provider tiles from the poll's answers again: no new sample */
 		this.noteTiles(m, raw.provided, Date.now());
 		this.stickyGen(m);
@@ -2729,6 +2802,7 @@ return view.extend({
 		this.paintWireguard();
 		this.paintPorts();
 		this.paintUpnp();
+		this.paintSplit();
 		this.paintTiles();
 		this.paintDrawer();
 		this.paintLive();
@@ -2736,11 +2810,11 @@ return view.extend({
 		/* the tiles' ResizeObserver lays out again when a tile changes
 		   size, so a poll lays out only when the tile set may change (the
 		   first one, wired or not, a WireGuard tunnel or none, ports or
-		   none, the provider tiles, UPnP's status or none); one that
+		   none, the provider tiles, UPnP's status or none, split routing); one that
 		   changes nothing measures nothing */
 		var extra = (this.m.extra || []).join(' ');
-		if (this.laidWired !== !!this.m.wired || this.laidWg !== !!this.m.wg || this.laidPorts !== !!this.m.portsTile || this.laidExtra !== extra || this.laidUpnp !== !!this.m.upnp) {
-			this.laidWired = !!this.m.wired; this.laidWg = !!this.m.wg; this.laidPorts = !!this.m.portsTile; this.laidExtra = extra; this.laidUpnp = !!this.m.upnp;
+		if (this.laidWired !== !!this.m.wired || this.laidWg !== !!this.m.wg || this.laidPorts !== !!this.m.portsTile || this.laidExtra !== extra || this.laidUpnp !== !!this.m.upnp || this.laidSplit !== !!this.m.split) {
+			this.laidWired = !!this.m.wired; this.laidWg = !!this.m.wg; this.laidPorts = !!this.m.portsTile; this.laidExtra = extra; this.laidUpnp = !!this.m.upnp; this.laidSplit = !!this.m.split;
 			this.scheduleLayout();
 		}
 	},
@@ -2783,13 +2857,13 @@ return view.extend({
 	buildTiles: function() {
 		var self = this;
 		this.tiles = {
-			hero: this.buildHero(), chart: this.buildChart(), radios: this.buildRadios(), clients: this.buildClients(),
+			hero: this.buildHero(), split: this.buildSplit(), chart: this.buildChart(), radios: this.buildRadios(), clients: this.buildClients(),
 			ports: this.buildPorts(),
 			upnp: this.buildUpnp(),
 			sys: this.buildSystem(), talk: this.buildTalkers(), ssids: this.buildSsids(), wg: this.buildWireguard()
 		};
 		this.tileNames = {
-			hero: _('Network path'), chart: _('Throughput', 'vantage'), radios: _('Radios'), clients: _('Clients'),
+			hero: _('Network path'), split: _('Split routing'), chart: _('Throughput', 'vantage'), radios: _('Radios'), clients: _('Clients'),
 			ports: _('Ports'),
 			upnp: _('UPnP'),
 			sys: _('System'), talk: _('Top talkers', 'vantage'), ssids: _('Wireless networks', 'vantage'), wg: _('WireGuard')
@@ -2810,9 +2884,9 @@ return view.extend({
 	   the WireGuard tile (a tunnel was seen); ports: with the Ports tile
 	   (two ports were); extra: with these provider tiles; upnp: with the
 	   UPnP tile (LuCI's UPnP status answered) */
-	layoutFor: function(tier, wired, wg, ports, extra, upnp) {
+	layoutFor: function(tier, wired, wg, ports, extra, upnp, split) {
 		var k = layout.key(tier, wired);
-		return layout.normalize(this.layouts[k] || null, tier, wired, wg, ports, extra, upnp);
+		return layout.normalize(this.layouts[k] || null, tier, wired, wg, ports, extra, upnp, split);
 	},
 
 	scheduleLayout: function() {
@@ -2828,8 +2902,8 @@ return view.extend({
 		var self = this, grid = this.el.grid, tiles = this.tiles;
 		var width = grid.clientWidth;
 		if (!width || !this.m) return;
-		var tier = layout.tier(width), cols = layout.cols(tier), wired = !!this.m.wired, wg = !!this.m.wg, ports = !!this.m.portsTile, extra = this.m.extra, upnp = !!this.m.upnp;
-		var list = this.drag ? this.drag.list : this.layoutFor(tier, wired, wg, ports, extra, upnp);
+		var tier = layout.tier(width), cols = layout.cols(tier), wired = !!this.m.wired, wg = !!this.m.wg, ports = !!this.m.portsTile, extra = this.m.extra, upnp = !!this.m.upnp, split = !!this.m.split;
+		var list = this.drag ? this.drag.list : this.layoutFor(tier, wired, wg, ports, extra, upnp, split);
 		var gap = parseFloat(window.getComputedStyle(grid).getPropertyValue('--vt-gap')) || 14;
 		var shown = list.filter(function(e) { return !e.hide; });
 		var on = Object.create(null);
@@ -2885,7 +2959,7 @@ return view.extend({
 			ghost.style.setProperty('--y', g.top.toFixed(1) + 'px');
 			ghost.style.height = g.h.toFixed(1) + 'px';
 		}
-		this.lay = { tier: tier, cols: cols, wired: wired, wg: wg, ports: ports, extra: extra, upnp: upnp, list: list, rects: p.rects, gap: gap, width: width };
+		this.lay = { tier: tier, cols: cols, wired: wired, wg: wg, ports: ports, extra: extra, upnp: upnp, split: split, list: list, rects: p.rects, gap: gap, width: width };
 
 		/* reading and tab order follow the layout; not while dragging,
 		   moving the dragged tile would end the drag */
@@ -2910,7 +2984,7 @@ return view.extend({
 		var l = this.lay;
 		if (!l) return;
 		var k = layout.key(l.tier, l.wired);
-		if (layout.same(list, layout.defaults(l.tier, l.wired, l.wg, l.ports, l.extra, l.upnp))) this.clearLayout(k);
+		if (layout.same(list, layout.defaults(l.tier, l.wired, l.wg, l.ports, l.extra, l.upnp, l.split))) this.clearLayout(k);
 		else this.layouts[k] = layout.compact(this.keepAbsent(list, this.layouts[k]));
 		writeLayouts(this.layouts);
 		this.viewChanged(layout.option(k));
@@ -5824,6 +5898,152 @@ return view.extend({
 		this.paintUpnp();
 		var btn = this.el.upnp.querySelectorAll('.vt-upnp-more')[0];
 		if (btn) btn.focus();
+	},
+
+	/* ---------------------------------------------------- split routing */
+
+	buildSplit: function() {
+		var self = this, el = this.el;
+		el.splitBadge = E('span', { 'class': 'vt-split-head-badge' });
+		el.splitRefresh = E('button', {
+			'type': 'button',
+			'class': 'vt-btn vt-split-btn',
+			'click': function() { self.triggerSplitCheck('all'); }
+		}, [ _('Recheck') ]);
+		var link = '';
+		for (var i = 0; i < LUCI_PROXY_PAGES.length && !link; i++) {
+			if (hasPage(LUCI_PROXY_PAGES[i])) link = pageLink(LUCI_PROXY_PAGES[i], _('Settings'));
+		}
+		el.split = E('div', {
+			'class': 'vt-split',
+			'click': function(ev) {
+				var t = ev.target && ev.target.closest ? ev.target.closest('[data-split-target]') : null;
+				var tgt = t && t.getAttribute('data-split-target');
+				if (tgt) self.triggerSplitCheck(tgt);
+			}
+		});
+		return E('section', { 'class': 'vt-tile vt-split-tile', 'aria-label': _('Split routing') }, [
+			tileHead('globe', _('Split routing'), [ el.splitBadge, el.splitRefresh, link ]),
+			el.split
+		]);
+	},
+
+	paintSplit: function() {
+		if (!this.m || !this.m.split) return;
+		var s = this.st.split, busy = this.st.splitBusy, el = this.el;
+		var checks = s && s.checks ? s.checks : null;
+		var cn = checks && checks.cn, ov = checks && checks.overseas, probes = checks && checks.probes;
+
+		var badgeText = _('Not tested'), badgeTone = 'muted';
+		if (busy) {
+			badgeText = _('Checking…'); badgeTone = 'muted';
+		} else if (checks) {
+			if (checks.split === 'split') { badgeText = _('Split active'); badgeTone = 'ok'; }
+			else if (checks.split === 'same') { badgeText = _('Direct / Same IP'); badgeTone = 'warn'; }
+			else if (checks.split === 'partial') { badgeText = _('Partial reachability'); badgeTone = 'warn'; }
+			else { badgeText = _('Check failed'); badgeTone = 'err'; }
+		}
+		patch(el.splitBadge, [ pill(badgeText, badgeTone) ]);
+		if (el.splitRefresh) {
+			el.splitRefresh.disabled = !!busy;
+			txt(el.splitRefresh, busy === 'all' ? _('Checking…') : _('Recheck'));
+		}
+
+		function probeTone(p) {
+			if (!p || !p.ok || p.ms == null) return 'err';
+			if (p.ms < 1000) return 'ok';
+			if (p.ms < 2000) return 'warn';
+			return 'err';
+		}
+		function ipCard(target, title, badge, info) {
+			var isBusy = busy === 'all' || busy === target;
+			var ok = info && info.ok && info.ip;
+			var ipText = isBusy ? _('Checking…') : (ok ? info.ip : (checks ? _('Unavailable') : fmt.DASH));
+			var sub = '';
+			if (!isBusy && ok) {
+				var parts = [];
+				if (info.geo) parts.push(info.geo);
+				if (info.isp && (!info.geo || info.geo.indexOf(info.isp) < 0)) parts.push(info.isp);
+				sub = parts.join(' · ');
+			}
+			var msText = !isBusy && ok && info.ms != null ? _('%s ms').format(fmt.count(info.ms)) : '';
+			return E('button', {
+				'type': 'button',
+				'class': 'vt-split-card' + (isBusy ? ' vt-split-busy' : '') + (checks && !isBusy && !ok ? ' vt-split-card-err' : ''),
+				'data-split-target': target,
+				'title': _('Click to recheck')
+			}, [
+				E('div', { 'class': 'vt-split-card-top' }, [
+					E('span', { 'class': 'vt-label' }, [ title ]),
+					badge ? pill(badge, ok ? 'muted' : (checks ? 'err' : 'muted')) : '',
+					msText ? E('span', { 'class': 'vt-hint vt-tn vt-split-ms' }, [ msText ]) : ''
+				]),
+				E('div', { 'class': 'vt-split-ip vt-mono vt-tn' }, [ ipText ]),
+				sub ? E('div', { 'class': 'vt-split-sub' }, [ sub ]) : E('div', { 'class': 'vt-split-sub vt-hint' }, [ isBusy ? _('Resolving exit…') : (checks ? _('Click to retry') : _('Waiting for probe')) ])
+			]);
+		}
+
+		var ovBadge = ov && ov.ok ? [ ov.country_code, ov.colo ].filter(Boolean).join(' · ') : '';
+		var probeDefs = [
+			{ id: 'baidu', name: _('Baidu') },
+			{ id: 'google', name: _('Google') },
+			{ id: 'github', name: _('GitHub') }
+		];
+		var probeNodes = probeDefs.map(function(d) {
+			var p = probes ? probes[d.id] : null;
+			var isBusy = busy === 'all' || busy === d.id;
+			var tone = isBusy ? 'off' : (p ? probeTone(p) : 'off');
+			var val = isBusy ? _('Checking…') : (p ? (p.ok && p.ms != null ? _('%s ms').format(fmt.count(p.ms)) : _('Timeout')) : fmt.DASH);
+			var dotCls = 'vt-status' + (tone === 'off' ? ' vt-status-off' : tone !== 'ok' ? ' vt-status-' + tone : '');
+			var codeStr = !isBusy && p && p.code ? 'HTTP ' + p.code : '';
+			return E('button', {
+				'type': 'button',
+				'class': 'vt-split-probe vt-split-probe-' + tone + (isBusy ? ' vt-split-busy' : ''),
+				'data-split-target': d.id,
+				'title': [ d.name, codeStr, _('Click to recheck') ].filter(Boolean).join(' · ')
+			}, [
+				E('span', { 'class': dotCls }),
+				E('span', { 'class': 'vt-split-probe-name' }, [ d.name ]),
+				codeStr ? E('span', { 'class': 'vt-split-probe-code vt-tn' }, [ codeStr ]) : '',
+				E('span', { 'class': 'vt-split-probe-ms vt-tn' }, [ val ])
+			]);
+		});
+
+		var footItems = [];
+		if (s && s.engine && s.engine !== 'none') {
+			var engLabel = s.engine === 'momo' ? 'Momo' : s.engine === 'passwall' ? 'Passwall' : s.engine;
+			footItems.push(E('span', { 'class': 'vt-split-eng' }, [
+				E('span', { 'class': 'vt-status' + (s.engine_up ? '' : ' vt-status-err') }),
+				E('span', {}, [ engLabel ])
+			]));
+		}
+		if (s && Array.isArray(s.selectors)) {
+			s.selectors.forEach(function(sel) {
+				var tone = sel.mode === 'target' ? 'ok' : sel.mode === 'fallback' ? 'warn' : 'muted';
+				var label = (sel.name || sel.selector) + ': ' + (sel.now || fmt.DASH);
+				var tip = [ sel.selector, sel.target ? _('Target: %s').format(sel.target) : '', sel.fallback ? _('Fallback: %s').format(sel.fallback) : '' ].filter(Boolean).join(' · ');
+				footItems.push(pill(label, tone, tip));
+			});
+		}
+		var ageText = checks && checks.at ? _('Checked %s').format(fmt.ago((checks.age_s || 0) * 1000)) : _('Click any item to check');
+
+		patch(el.split, [
+			E('div', { 'class': 'vt-split-grid' }, [
+				ipCard('cn', _('Domestic exit'), 'CN', cn),
+				ipCard('overseas', _('Overseas exit'), ovBadge || 'PROXY', ov),
+				E('div', { 'class': 'vt-split-card vt-split-probes-card' }, [
+					E('div', { 'class': 'vt-split-card-top' }, [
+						E('span', { 'class': 'vt-label' }, [ _('Connectivity') ]),
+						E('span', { 'class': 'vt-hint' }, [ _('Click to recheck') ])
+					]),
+					E('div', { 'class': 'vt-split-probes' }, probeNodes)
+				])
+			]),
+			E('div', { 'class': 'vt-split-foot' }, [
+				E('div', { 'class': 'vt-split-selectors' }, footItems),
+				E('span', { 'class': 'vt-hint vt-tn' }, [ ageText ])
+			])
+		]);
 	},
 
 	/* ------------------------------------------------------------ ports */

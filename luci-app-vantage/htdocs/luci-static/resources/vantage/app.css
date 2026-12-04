@@ -273,7 +273,9 @@ html[data-darkmode="true"] .vt-app {
 	background: var(--vt-surface-3); color: var(--vt-text-2);
 }
 .vt-app .vt-pill-accent { background: var(--vt-accent-fill); color: var(--vt-accent-fill-ink); }
+.vt-app .vt-pill-ok { background: var(--vt-ok-soft); color: var(--vt-ok-text); }
 .vt-app .vt-pill-warn { background: var(--vt-warn-soft); color: var(--vt-warn-text); }
+.vt-app .vt-pill-err { background: var(--vt-err-soft); color: var(--vt-err-text); }
 
 .vt-app .vt-band {
 	display: inline-flex; align-items: center; height: 18px; padding: 0 6px;
@@ -1923,3 +1925,49 @@ html[data-darkmode="true"] .vt-app {
 .vt-app.vt-low .vt-flow-on { opacity: .8; }
 .vt-app.vt-low .vt-flow-3.vt-flow-on { stroke-width: 3; }
 .vt-app.vt-low .vt-flows { display: none; }
+
+/* Split routing: domestic exit IP, overseas exit IP, Passwall-style probes,
+   and active proxy selectors */
+.vt-app .vt-split-btn { height: 24px; padding: 0 9px; font-size: var(--vt-fs-sm); line-height: 22px; }
+.vt-app .vt-split { display: flex; flex-direction: column; gap: var(--vt-sp-2); }
+.vt-app .vt-split-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr));
+	gap: var(--vt-sp-2);
+}
+.vt-app .vt-split-card {
+	display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; gap: 4px; min-width: 0;
+	margin: 0; padding: 10px 12px; border: 1px solid var(--vt-line); border-radius: var(--vt-r);
+	background: var(--vt-surface-2); box-shadow: none; color: var(--vt-text);
+	text-align: left; height: auto; line-height: 1.35; text-transform: none; font-weight: var(--vt-fw-regular);
+}
+.vt-app button.vt-split-card { cursor: pointer; transition: border-color .15s, background-color .15s; }
+.vt-app button.vt-split-card:hover { border-color: color-mix(in oklab, var(--vt-accent-line) 55%, var(--vt-line)); background: var(--vt-surface); }
+.vt-app .vt-split-card-err { border-color: color-mix(in oklab, var(--vt-err) 45%, var(--vt-line)); }
+.vt-app .vt-split-busy { opacity: .72; }
+.vt-app .vt-split-card-top { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 18px; }
+.vt-app .vt-split-ms { margin-left: auto; font-size: var(--vt-fs-micro); }
+.vt-app .vt-split-ip { font-size: var(--vt-fs-md); font-weight: var(--vt-fw-semibold); line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vt-app .vt-split-sub { font-size: var(--vt-fs-sm); color: var(--vt-text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vt-app .vt-split-probes-card { gap: 6px; }
+.vt-app .vt-split-probes-card .vt-split-card-top { justify-content: space-between; }
+.vt-app .vt-split-probes { display: flex; flex-direction: column; gap: 5px; }
+.vt-app button.vt-split-probe {
+	display: flex; align-items: center; gap: 8px; min-width: 0; width: 100%; margin: 0; padding: 5px 8px;
+	border: 1px solid var(--vt-line); border-radius: var(--vt-r-sm); background: var(--vt-surface);
+	box-shadow: none; color: var(--vt-text); text-align: left; height: auto; line-height: 1.3;
+	cursor: pointer; transition: border-color .15s, background-color .15s;
+}
+.vt-app button.vt-split-probe:hover { border-color: color-mix(in oklab, var(--vt-accent-line) 55%, var(--vt-line)); background: var(--vt-hover); }
+.vt-app .vt-split-probe .vt-status { margin: 0; flex: none; }
+.vt-app .vt-split-probe-name { font-size: var(--vt-fs-sm); font-weight: var(--vt-fw-semibold); }
+.vt-app .vt-split-probe-code { font-size: var(--vt-fs-micro); color: var(--vt-text-3); }
+.vt-app .vt-split-probe-ms { margin-left: auto; font-size: var(--vt-fs-sm); font-weight: var(--vt-fw-semibold); white-space: nowrap; }
+.vt-app .vt-split-probe-ok .vt-split-probe-ms { color: var(--vt-ok-text); }
+.vt-app .vt-split-probe-warn .vt-split-probe-ms { color: var(--vt-warn-text); }
+.vt-app .vt-split-probe-err .vt-split-probe-ms { color: var(--vt-err-text); }
+.vt-app .vt-split-probe-off .vt-split-probe-ms { color: var(--vt-text-3); }
+.vt-app .vt-split-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; padding-top: 2px; }
+.vt-app .vt-split-selectors { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.vt-app .vt-split-eng { display: inline-flex; align-items: center; gap: 5px; font-size: var(--vt-fs-sm); font-weight: var(--vt-fw-semibold); color: var(--vt-text-2); margin-right: 4px; }
+.vt-app .vt-split-eng .vt-status { margin: 0; flex: none; }

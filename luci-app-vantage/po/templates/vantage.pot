@@ -3207,3 +3207,78 @@ msgstr ""
 #: luci-app-vantage/htdocs/luci-static/resources/view/vantage/overview.js:4784
 msgid "−%d min"
 msgstr ""
+
+msgid "Baidu"
+msgstr ""
+
+msgid "Check failed"
+msgstr ""
+
+msgid "Checked %s"
+msgstr ""
+
+msgid "Checking…"
+msgstr ""
+
+msgid "Click any item to check"
+msgstr ""
+
+msgid "Click to recheck"
+msgstr ""
+
+msgid "Click to retry"
+msgstr ""
+
+msgid "Connectivity"
+msgstr ""
+
+msgid "Direct / Same IP"
+msgstr ""
+
+msgid "Domestic exit"
+msgstr ""
+
+msgid "Fallback: %s"
+msgstr ""
+
+msgid "GitHub"
+msgstr ""
+
+msgid "Google"
+msgstr ""
+
+msgid "Not tested"
+msgstr ""
+
+msgid "Overseas exit"
+msgstr ""
+
+msgid "Partial reachability"
+msgstr ""
+
+msgid "Recheck"
+msgstr ""
+
+msgid "Resolving exit…"
+msgstr ""
+
+msgid "Settings"
+msgstr ""
+
+msgid "Split active"
+msgstr ""
+
+msgid "Split routing"
+msgstr ""
+
+msgid "Target: %s"
+msgstr ""
+
+msgid "Timeout"
+msgstr ""
+
+msgid "Unavailable"
+msgstr ""
+
+msgid "Waiting for probe"
+msgstr ""

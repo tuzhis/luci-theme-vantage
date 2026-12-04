@@ -3332,6 +3332,81 @@ msgstr "区域 %s 和 %s（若两者共用设备）"
 msgid "−%d min"
 msgstr "−%d 分钟"
 
+msgid "Baidu"
+msgstr "百度"
+
+msgid "Check failed"
+msgstr "检测失败"
+
+msgid "Checked %s"
+msgstr "检测于 %s"
+
+msgid "Checking…"
+msgstr "检测中…"
+
+msgid "Click any item to check"
+msgstr "点击任意项可单独检测"
+
+msgid "Click to recheck"
+msgstr "点击重新检测"
+
+msgid "Click to retry"
+msgstr "点击重试"
+
+msgid "Connectivity"
+msgstr "连通性检测"
+
+msgid "Direct / Same IP"
+msgstr "直连 / 同出口"
+
+msgid "Domestic exit"
+msgstr "国内出口"
+
+msgid "Fallback: %s"
+msgstr "回退: %s"
+
+msgid "GitHub"
+msgstr "GitHub"
+
+msgid "Google"
+msgstr "Google"
+
+msgid "Not tested"
+msgstr "未检测"
+
+msgid "Overseas exit"
+msgstr "海外出口"
+
+msgid "Partial reachability"
+msgstr "部分可达"
+
+msgid "Recheck"
+msgstr "重新检测"
+
+msgid "Resolving exit…"
+msgstr "正在探测出口…"
+
+msgid "Settings"
+msgstr "设置"
+
+msgid "Split active"
+msgstr "分流正常"
+
+msgid "Split routing"
+msgstr "国内外分流"
+
+msgid "Target: %s"
+msgstr "目标: %s"
+
+msgid "Timeout"
+msgstr "超时 / 不可达"
+
+msgid "Unavailable"
+msgstr "无法获取"
+
+msgid "Waiting for probe"
+msgstr "等待检测"
+
 #~ msgid ""
 #~ "Vantage dashboard: name stations and keep a station's weak signal out of "
 #~ "the warnings (luci.vantage set_alias and set_quiet: validated names and "

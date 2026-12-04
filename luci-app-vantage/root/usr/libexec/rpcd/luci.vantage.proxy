@@ -1,0 +1,563 @@
+#!/usr/bin/ucode -S
+// luci-app-vantage: split routing status, proxy selectors, and Passwall-style
+// connectivity checks (domestic IP, overseas IP + geo, Baidu/Google/GitHub).
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import { stdin, open, popen, access, lstat, mkdir, chmod, readfile, writefile, rename } from 'fs';
+import { cursor } from 'uci';
+import { connect } from 'ubus';
+
+const DIR = '/var/run/vantage-proxy';
+const LOCK_FILE = DIR + '/lock';
+const CACHE_FILE = DIR + '/cache.json';
+const CACHE_TMP = DIR + '/cache.json.tmp';
+const CURL_CFG = DIR + '/clash.curl';
+const MOMO_CFG = '/etc/momo/run/config.json';
+const CURL = '/usr/bin/curl';
+
+const CACHE_MAX = 65536;
+const STALE_S = 120;
+const ALLOWED_TARGETS = [ 'all', 'cn', 'overseas', 'baidu', 'google', 'github' ];
+
+const RE_IPV4 = /^([0-9]{1,3}\.){3}[0-9]{1,3}$/;
+const RE_IPV6 = /^[0-9a-fA-F:]{3,45}$/;
+const RE_CLASH_LOCAL = /^http:\/\/(127\.0\.0\.1|localhost):([0-9]{1,5})$/;
+const RE_PORT = /^[0-9]{1,5}$/;
+
+function now_ms() {
+	let t = clock(true);
+	return t[0] * 1000 + int(t[1] / 1000000);
+}
+
+function dir_ok() {
+	let st = lstat(DIR);
+
+	if (!st) {
+		mkdir(DIR, 0700);
+		st = lstat(DIR);
+	}
+
+	return st?.type == 'directory' && st.uid === 0 && !(st.mode & 0077);
+}
+
+function safe_json(str) {
+	if (type(str) != 'string' || !length(str))
+		return null;
+	let t = trim(str);
+	if (substr(t, 0, 1) != '{' || substr(t, -1) != '}')
+		return null;
+	let ok = true, res = null;
+	// ucode json() throws on invalid JSON
+	try {
+		res = json(t);
+	} catch (e) {
+		ok = false;
+	}
+	return (ok && type(res) == 'object') ? res : null;
+}
+
+function read_cache() {
+	let raw = readfile(CACHE_FILE, CACHE_MAX);
+	let c = safe_json(raw);
+	if (!c)
+		return null;
+	let now = time();
+	if (type(c.at) == 'int' && c.at > 0) {
+		let age = now - c.at;
+		if (age < 0) age = 0;
+		c.age_s = age;
+		c.stale = age > STALE_S;
+	} else {
+		c.age_s = null;
+		c.stale = true;
+	}
+	return c;
+}
+
+function write_cache(c) {
+	if (!dir_ok())
+		return false;
+	if (!writefile(CACHE_TMP, sprintf('%J\n', c)))
+		return false;
+	chmod(CACHE_TMP, 0600);
+	return rename(CACHE_TMP, CACHE_FILE);
+}
+
+function sh_quote(s) {
+	return "'" + replace(s, "'", "'\\''") + "'";
+}
+
+function read_pipe(p, limit) {
+	if (!p)
+		return '';
+	let out = '';
+	while (length(out) < limit) {
+		let chunk = p.read(limit - length(out));
+		if (type(chunk) != 'string' || !length(chunk))
+			break;
+		out += chunk;
+	}
+	return out;
+}
+
+function parse_clash_listen(listen) {
+	if (type(listen) != 'string')
+		return null;
+	let m = match(trim(listen), /^(127\.0\.0\.1|localhost|0\.0\.0\.0|):([0-9]{1,5})$/);
+	if (!m)
+		return null;
+	let port = int(m[2]);
+	return (port >= 1 && port <= 65535) ? 'http://127.0.0.1:' + port : null;
+}
+
+function validate_clash_url(u) {
+	if (type(u) != 'string')
+		return null;
+	let m = match(trim(u), RE_CLASH_LOCAL);
+	if (!m)
+		return null;
+	let port = int(m[2]);
+	return (port >= 1 && port <= 65535) ? 'http://' + m[1] + ':' + port : null;
+}
+
+function service_running(svcs, name) {
+	let insts = svcs?.[name]?.instances;
+	if (type(insts) != 'object')
+		return false;
+	for (let k in keys(insts)) {
+		if (insts[k]?.running === true)
+			return true;
+	}
+	return false;
+}
+
+function read_engine_state() {
+	let ctx = cursor();
+	let has_momo = false, momo_en = false, momo_rproxy = false, momo_secret = null;
+	let has_pg = false, pg_en = false, pg_url = null, pg_secret = null, pg_rules = [];
+	let has_pw = false, pw_en = false, pw_local = true, socks_arg = '';
+
+	if (ctx.load('momo')) {
+		has_momo = true;
+		momo_en = ctx.get('momo', 'config', 'enabled') == '1';
+		momo_rproxy = ctx.get('momo', 'proxy', 'router_proxy') == '1';
+		momo_secret = ctx.get('momo', 'mixin', 'external_control_api_secret');
+	}
+
+	if (ctx.load('proxyguard')) {
+		has_pg = true;
+		pg_en = ctx.get('proxyguard', 'config', 'enabled') == '1';
+		pg_url = validate_clash_url(ctx.get('proxyguard', 'clash', 'api_url'));
+		pg_secret = ctx.get('proxyguard', 'clash', 'secret');
+		ctx.foreach('proxyguard', 'rule', function(s) {
+			if (s.enabled == '1' && type(s.selector) == 'string' && length(s.selector) > 0) {
+				push(pg_rules, {
+					name: s.name || s.selector,
+					selector: s.selector,
+					target: s.target || '',
+					fallback: s.fallback || ''
+				});
+			}
+		});
+	}
+
+	if (ctx.load('passwall')) {
+		has_pw = true;
+		let g_en = ctx.get('passwall', '@global[0]', 'enabled');
+		if (g_en != null) {
+			pw_en = g_en == '1';
+			pw_local = ctx.get('passwall', '@global[0]', 'localhost_proxy') != '0';
+			if (pw_en && !pw_local) {
+				let sp = ctx.get('passwall', '@socks[0]', 'port');
+				if (type(sp) == 'string' && match(sp, RE_PORT)) {
+					let pn = int(sp);
+					if (pn >= 1 && pn <= 65535)
+						socks_arg = ' -x socks5h://127.0.0.1:' + pn;
+				}
+			}
+		}
+	}
+
+	let ub = connect();
+	let svcs = ub ? ub.call('service', 'list') : null;
+	let momo_up = service_running(svcs, 'momo');
+	let pg_up = service_running(svcs, 'proxyguard');
+	let pw_up = service_running(svcs, 'passwall');
+
+	let clash_url = pg_url;
+	let clash_secret = (type(pg_secret) == 'string' && length(pg_secret) > 0) ? pg_secret : momo_secret;
+
+	if (has_momo && (!clash_url || type(clash_secret) != 'string' || !length(clash_secret))) {
+		let mcfg = safe_json(readfile(MOMO_CFG, 262144));
+		let api = mcfg?.experimental?.clash_api;
+		if (type(api) == 'object') {
+			if (!clash_url)
+				clash_url = parse_clash_listen(api.external_controller);
+			if ((type(clash_secret) != 'string' || !length(clash_secret)) && type(api.secret) == 'string' && length(api.secret) > 0)
+				clash_secret = api.secret;
+		}
+	}
+
+	let engine = 'none';
+	let engine_up = false;
+	if (momo_en || momo_up) {
+		engine = 'momo';
+		engine_up = momo_up;
+	} else if (pw_en || pw_up) {
+		engine = 'passwall';
+		engine_up = pw_up;
+	} else if (has_momo) {
+		engine = 'momo';
+	} else if (has_pw) {
+		engine = 'passwall';
+	}
+
+	let selectors = [];
+	if (clash_url && access(CURL, 'x') && dir_ok()) {
+		let hdr_cfg = '';
+		if (type(clash_secret) == 'string' && length(clash_secret) > 0) {
+			let clean_secret = replace(replace(replace(clash_secret, '\r', ''), '\n', ''), '"', '\\"');
+			if (writefile(CURL_CFG, '-H "Authorization: Bearer ' + clean_secret + '"\n')) {
+				chmod(CURL_CFG, 0600);
+				hdr_cfg = ' -K ' + sh_quote(CURL_CFG);
+			}
+		}
+		let p = popen(CURL + ' -s -m 1' + hdr_cfg + ' ' + sh_quote(clash_url + '/proxies'), 'r');
+		if (p) {
+			let body = read_pipe(p, 262144);
+			let rc = p.close();
+			let data = (rc === 0) ? safe_json(body) : null;
+			let proxies = (type(data?.proxies) == 'object') ? data.proxies : null;
+			if (proxies) {
+				if (length(pg_rules) > 0) {
+					for (let r in pg_rules) {
+						let entry = proxies[r.selector];
+						let now = (type(entry?.now) == 'string') ? entry.now : null;
+						let mode = 'other';
+						if (now != null) {
+							if (r.target != '' && now == r.target)
+								mode = 'target';
+							else if (r.fallback != '' && now == r.fallback)
+								mode = 'fallback';
+						}
+						push(selectors, {
+							name: r.name,
+							selector: r.selector,
+							now: now,
+							target: r.target,
+							fallback: r.fallback,
+							mode: mode
+						});
+					}
+				} else {
+					for (let k in keys(proxies)) {
+						let entry = proxies[k];
+						if (entry?.type == 'Selector' && type(entry.now) == 'string' && length(selectors) < 4) {
+							push(selectors, {
+								name: k,
+								selector: k,
+								now: entry.now,
+								target: '',
+								fallback: '',
+								mode: 'other'
+							});
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let available = has_momo || has_pg || has_pw || length(selectors) > 0;
+
+	return {
+		available: available,
+		has_curl: access(CURL, 'x'),
+		engine: engine,
+		engine_up: engine_up,
+		router_proxy: momo_rproxy || (pw_en && !pw_local),
+		proxyguard_up: pg_up,
+		selectors: selectors,
+		_socks_arg: socks_arg
+	};
+}
+
+function parse_probe(raw, is_google) {
+	if (type(raw) != 'string' || !length(raw))
+		return { ok: false, code: 0, ms: null };
+	let m = match(trim(raw), /^([0-9]{3}):([0-9]+(\.[0-9]+)?)$/);
+	if (!m)
+		return { ok: false, code: 0, ms: null };
+	let code = int(m[1]);
+	let sec = +m[2];
+	let ms = int(sec * 1000 + 0.5);
+	let ok = is_google ? (code === 204 || (code >= 200 && code < 400)) : (code >= 200 && code < 400);
+	return { ok: ok, code: code, ms: ms };
+}
+
+function parse_time_tail(raw) {
+	if (type(raw) != 'string')
+		return { body: '', ms: null };
+	let m = match(raw, /^(.*)__VANTAGE_TIME:([0-9]+(\.[0-9]+)?)[ \t\r\n]*$/s);
+	if (!m)
+		return { body: trim(raw), ms: null };
+	return { body: trim(m[1]), ms: int((+m[2]) * 1000 + 0.5) };
+}
+
+function parse_cn_ipip(raw) {
+	let p = parse_time_tail(raw);
+	let m = match(p.body, /([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})[ \t]+来自于(：|:)[ \t]*(.+)$/);
+	if (m && match(m[1], RE_IPV4)) {
+		let geo = trim(replace(m[3], /[ \t]+/g, ' '));
+		return { ok: true, ip: m[1], geo: geo, ms: p.ms };
+	}
+	return null;
+}
+
+function parse_cf_trace(raw) {
+	let p = parse_time_tail(raw);
+	let ip = null, loc = null, colo = null;
+	for (let line in split(p.body, '\n')) {
+		let kv = split(trim(line), '=', 2);
+		if (length(kv) != 2) continue;
+		if (kv[0] == 'ip') ip = kv[1];
+		else if (kv[0] == 'loc') loc = kv[1];
+		else if (kv[0] == 'colo') colo = kv[1];
+	}
+	return { ip: ip, loc: loc, colo: colo, ms: p.ms };
+}
+
+function run_checks(target, st) {
+	if (!access(CURL, 'x'))
+		return { v: 1, error: 'no_curl' };
+
+	if (!dir_ok())
+		return { v: 1, error: 'busy' };
+
+	let lock = open(LOCK_FILE, 'a', 0600);
+	if (!lock || lock.lock('xn') !== true) {
+		return {
+			v: 1,
+			busy: true,
+			checks: read_cache()
+		};
+	}
+
+	let cached = read_cache() || {
+		at: 0,
+		cn: { ok: false, ip: null, geo: null, ms: null },
+		overseas: { ok: false, ip: null, geo: null, country_code: null, colo: null, isp: null, ms: null },
+		split: 'unknown',
+		probes: {
+			baidu: { ok: false, code: 0, ms: null },
+			google: { ok: false, code: 0, ms: null },
+			github: { ok: false, code: 0, ms: null }
+		}
+	};
+
+	let socks = st._socks_arg || '';
+	let do_cn = (target == 'all' || target == 'cn');
+	let do_ov = (target == 'all' || target == 'overseas');
+	let do_bd = (target == 'all' || target == 'baidu');
+	let do_gg = (target == 'all' || target == 'google');
+	let do_gh = (target == 'all' || target == 'github');
+
+	// Launch selected curl probes concurrently so check('all') finishes quickly
+	let h_cn = do_cn ? popen(CURL + " -4 -s -m 5 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' http://myip.ipip.net", 'r') : null;
+	let h_ov_ip = do_ov ? popen(CURL + " -4 -s -m 6" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://api.ipify.org", 'r') : null;
+	let h_ov_cf = do_ov ? popen(CURL + " -4 -s -m 6" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://www.cloudflare.com/cdn-cgi/trace", 'r') : null;
+	let h_bd = do_bd ? popen(CURL + " -4 -L --max-time 5 -o /dev/null -I -sk -w '%{http_code}:%{time_starttransfer}' https://www.baidu.com", 'r') : null;
+	let h_gg = do_gg ? popen(CURL + " -4 --max-time 6" + socks + " -o /dev/null -I -sk -w '%{http_code}:%{time_starttransfer}' https://www.google.com/generate_204", 'r') : null;
+	let h_gh = do_gh ? popen(CURL + " -4 --max-time 6" + socks + " -o /dev/null -I -sk -w '%{http_code}:%{time_starttransfer}' https://github.com", 'r') : null;
+
+	if (do_cn) {
+		let r = null;
+		if (h_cn) {
+			let out = read_pipe(h_cn, 8192);
+			let rc = h_cn.close();
+			if (rc === 0)
+				r = parse_cn_ipip(out);
+		}
+		if (!r) {
+			let fb = popen(CURL + " -4 -s -m 4 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' http://members.3322.org/dyndns/getip", 'r');
+			if (fb) {
+				let out = read_pipe(fb, 1024);
+				let rc = fb.close();
+				if (rc === 0) {
+					let p = parse_time_tail(out);
+					if (match(p.body, RE_IPV4)) {
+						let geo = '';
+						let hg = popen(CURL + " -4 -s -m 3 'http://ip-api.com/json/" + p.body + "?fields=status,country,city,isp&lang=zh-CN'", 'r');
+						if (hg) {
+							let gout = read_pipe(hg, 4096);
+							let grc = hg.close();
+							let gj = (grc === 0) ? safe_json(gout) : null;
+							if (gj && gj.status == 'success') {
+								let gp = [];
+								if (gj.country) push(gp, gj.country);
+								if (gj.city && gj.city != gj.country) push(gp, gj.city);
+								if (gj.isp) push(gp, gj.isp);
+								geo = join(' ', gp);
+							}
+						}
+						r = { ok: true, ip: p.body, geo: geo, ms: p.ms };
+					}
+				}
+			}
+		}
+		cached.cn = r || { ok: false, ip: null, geo: null, ms: null };
+	}
+
+	if (do_ov) {
+		let ip4 = null, ms = null;
+		if (h_ov_ip) {
+			let out = read_pipe(h_ov_ip, 1024);
+			let rc = h_ov_ip.close();
+			if (rc === 0) {
+				let p = parse_time_tail(out);
+				if (match(p.body, RE_IPV4)) {
+					ip4 = p.body;
+					ms = p.ms;
+				}
+			}
+		}
+		if (!ip4) {
+			let fb_ov = popen(CURL + " -4 -s -m 5" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://ipv4.icanhazip.com", 'r');
+			if (fb_ov) {
+				let out = read_pipe(fb_ov, 1024);
+				let rc = fb_ov.close();
+				if (rc === 0) {
+					let p = parse_time_tail(out);
+					if (match(p.body, RE_IPV4)) {
+						ip4 = p.body;
+						ms = p.ms;
+					}
+				}
+			}
+		}
+		let cf = null;
+		if (h_ov_cf) {
+			let out = read_pipe(h_ov_cf, 4096);
+			let rc = h_ov_cf.close();
+			if (rc === 0)
+				cf = parse_cf_trace(out);
+		}
+		let use_ip = ip4 || (cf && cf.ip && (match(cf.ip, RE_IPV4) || match(cf.ip, RE_IPV6)) ? cf.ip : null);
+		if (use_ip) {
+			let geo = null, cc = cf ? cf.loc : null, isp = null;
+			// Safe strict IP validated by RE_IPV4 / RE_IPV6
+			if (match(use_ip, RE_IPV4) || match(use_ip, RE_IPV6)) {
+				let hg = popen(CURL + " -4 -s -m 3 'http://ip-api.com/json/" + use_ip + "?fields=status,country,countryCode,regionName,city,isp&lang=zh-CN'", 'r');
+				if (hg) {
+					let gout = read_pipe(hg, 4096);
+					let grc = hg.close();
+					let gj = (grc === 0) ? safe_json(gout) : null;
+					if (gj && gj.status == 'success') {
+						let parts = [];
+						if (gj.country) push(parts, gj.country);
+						if (gj.city && gj.city != gj.country) push(parts, gj.city);
+						geo = join(' ', parts);
+						if (gj.countryCode) cc = gj.countryCode;
+						if (gj.isp) isp = gj.isp;
+					}
+				}
+			}
+			cached.overseas = {
+				ok: true,
+				ip: use_ip,
+				geo: geo,
+				country_code: cc,
+				colo: cf ? cf.colo : null,
+				isp: isp,
+				ms: ms != null ? ms : (cf ? cf.ms : null)
+			};
+		} else {
+			cached.overseas = { ok: false, ip: null, geo: null, country_code: null, colo: null, isp: null, ms: null };
+		}
+	}
+
+	if (do_bd) {
+		let out = h_bd ? read_pipe(h_bd, 256) : '';
+		let rc = h_bd ? h_bd.close() : 1;
+		cached.probes ??= {};
+		cached.probes.baidu = (rc === 0) ? parse_probe(out, false) : { ok: false, code: 0, ms: null };
+	}
+	if (do_gg) {
+		let out = h_gg ? read_pipe(h_gg, 256) : '';
+		let rc = h_gg ? h_gg.close() : 1;
+		cached.probes ??= {};
+		cached.probes.google = (rc === 0) ? parse_probe(out, true) : { ok: false, code: 0, ms: null };
+	}
+	if (do_gh) {
+		let out = h_gh ? read_pipe(h_gh, 256) : '';
+		let rc = h_gh ? h_gh.close() : 1;
+		cached.probes ??= {};
+		cached.probes.github = (rc === 0) ? parse_probe(out, false) : { ok: false, code: 0, ms: null };
+	}
+
+	if (cached.cn?.ok && cached.overseas?.ok && cached.cn.ip && cached.overseas.ip)
+		cached.split = (cached.cn.ip != cached.overseas.ip) ? 'split' : 'same';
+	else if (cached.cn?.ok || cached.overseas?.ok)
+		cached.split = 'partial';
+	else
+		cached.split = 'unknown';
+
+	cached.at = time();
+	cached.age_s = 0;
+	cached.stale = false;
+	write_cache(cached);
+	lock.close();
+
+	return {
+		v: 1,
+		busy: false,
+		available: st.available,
+		has_curl: st.has_curl,
+		engine: st.engine,
+		engine_up: st.engine_up,
+		router_proxy: st.router_proxy,
+		proxyguard_up: st.proxyguard_up,
+		selectors: st.selectors,
+		checks: cached
+	};
+}
+
+function read_stdin_args() {
+	let raw = stdin.read('all');
+	return safe_json(raw) || {};
+}
+
+if (ARGV[0] == 'list') {
+	print('{ "status": {}, "check": { "target": "str" } }\n');
+} else if (ARGV[0] == 'call' && ARGV[1] == 'status') {
+	let st = read_engine_state();
+	let checking = false;
+	if (dir_ok()) {
+		let lock = open(LOCK_FILE, 'a', 0600);
+		if (lock) {
+			checking = (lock.lock('xn') !== true);
+			lock.close();
+		}
+	}
+	print(sprintf('%J', {
+		v: 1,
+		available: st.available,
+		has_curl: st.has_curl,
+		engine: st.engine,
+		engine_up: st.engine_up,
+		router_proxy: st.router_proxy,
+		proxyguard_up: st.proxyguard_up,
+		selectors: st.selectors,
+		checking: checking,
+		checks: read_cache()
+	}), '\n');
+} else if (ARGV[0] == 'call' && ARGV[1] == 'check') {
+	let args = read_stdin_args();
+	let target = (type(args.target) == 'string' && length(args.target) > 0) ? args.target : 'all';
+	if (index(ALLOWED_TARGETS, target) < 0) {
+		print(sprintf('%J', { v: 1, error: 'bad_target' }), '\n');
+	} else {
+		let st = read_engine_state();
+		print(sprintf('%J', run_checks(target, st)), '\n');
+	}
+}

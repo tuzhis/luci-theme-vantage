@@ -279,6 +279,8 @@ const READ_UBUS = {
 	/* the app's executable plugin: a DSA switch chip's own byte counters,
 	   ethtool -S on each of the device's DSA ports (#156; PORTS_* below) */
 	'luci.vantage.ports': [ 'counters' ],
+	/* the app's executable proxy/split routing plugin */
+	'luci.vantage.proxy': [ 'status', 'check' ],
 	/* not survey (#124): luci.vantage survey reads it through nl80211 */
 	'iwinfo': [ 'assoclist', 'info' ],
 	'hostapd.*': [ 'get_clients', 'get_status' ],
