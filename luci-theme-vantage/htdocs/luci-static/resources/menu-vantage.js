@@ -1803,6 +1803,25 @@ return baseclass.extend({
 
 		const reset = () => { if (this.fly && this.scrim) this.scrim.hidden = this.fly.hidden || !this.mqMobile.matches; };
 		if (this.mqMobile.addEventListener) this.mqMobile.addEventListener('change', reset);
+
+		const liftField = () => {
+			const vv = window.visualViewport;
+			if (!vv) return;
+			const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+			this.root.style.setProperty('--vt-kb-pad', (kb ? kb + 24 : 0) + 'px');
+			const el = document.activeElement;
+			if (kb && el && el.matches && el.matches('input, select, textarea') && el.scrollIntoView)
+				setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50);
+		};
+		if (window.visualViewport) {
+			window.visualViewport.addEventListener('resize', liftField);
+			window.visualViewport.addEventListener('scroll', liftField);
+		}
+		document.addEventListener('focusin', ev => {
+			const el = ev.target;
+			if (!this.mqMobile.matches || !el || !el.matches || !el.matches('input, select, textarea')) return;
+			if (el.scrollIntoView) setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 150);
+		});
 	},
 
 	/* -------------------------------------------------------- theme */

@@ -39,7 +39,7 @@
 <html lang="{{ entityencode(dispatcher.lang ?? 'en', true) }}" data-darkmode="true" data-vt-look-theme="{{ look_theme }}" data-vt-look-login="{{ look_login }}" data-vt-look-power="{{ look_power }}" data-vt-look-unfocused="{{ look_unfocused }}">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
 <meta name="robots" content="noindex">
 <title>{{ entityencode(_('Log in'), true) }} · LuCI</title>
@@ -106,6 +106,21 @@
 (function (form) {
 	var input = form && form.querySelector('input[name="luci_password"]');
 	if (input) input.focus();
+	function lift() {
+		var vv = window.visualViewport;
+		if (!vv) return;
+		var kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+		document.documentElement.style.setProperty('--vt-kb-pad', (kb ? kb + 24 : 0) + 'px');
+		var a = document.activeElement;
+		if (kb && a && a.scrollIntoView) setTimeout(function () { a.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, 50);
+	}
+	if (window.visualViewport) {
+		window.visualViewport.addEventListener('resize', lift);
+		window.visualViewport.addEventListener('scroll', lift);
+	}
+	if (form) form.addEventListener('focusin', function (ev) {
+		if (ev.target && ev.target.scrollIntoView) setTimeout(function () { ev.target.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, 150);
+	});
 	if (!form || location.protocol === 'https:') return;
 	var ports = [];
 	try { ports = JSON.parse(form.getAttribute('data-https-ports') || '[]'); } catch (e) {}

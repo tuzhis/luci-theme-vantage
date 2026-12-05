@@ -305,6 +305,7 @@ html {
 body {
 	margin: 0;
 	min-height: 100vh;
+	min-height: 100dvh;
 	background: var(--bg);
 	color: var(--text);
 	font: 400 var(--fs-base)/1.5 var(--font);
@@ -2697,7 +2698,7 @@ body[data-page^="admin-status-channel_analysis"] #view [data-tab-title]:not([dat
 
 .vt-login-page {
 	display: flex; align-items: center; justify-content: center;
-	padding: var(--sp-4);
+	padding: var(--sp-4) var(--sp-4) max(var(--sp-4), var(--vt-kb-pad, 0px));
 }
 html[data-darkmode="true"] .vt-login-page {
 	background:
@@ -2714,7 +2715,7 @@ html:not([data-darkmode="true"]) .vt-login-page {
 }
 /* the backdrop (login.js: packets or starfield), between the grid and the card */
 .vt-login-sky { position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; }
-.vt-login { position: relative; width: min(380px, 100%); }
+.vt-login { position: relative; width: min(380px, 100%); margin: auto; }
 .vt-login-card {
 	padding: var(--sp-6);
 	background: var(--s1);
@@ -3603,7 +3604,7 @@ body[data-page="admin-system-filemanager"] .sort-button { border-color: var(--li
 	.cbi-progressbar { max-width: none; }
 	.network-status-table > .ifacebox { max-width: none; }
 
-	#modal_overlay { padding: var(--sp-3); }
+	#modal_overlay { padding: var(--sp-3) var(--sp-3) max(var(--sp-4), var(--vt-kb-pad, 0px)); }
 	#modal_overlay > .modal { padding: var(--sp-4); }
 	#modal_overlay > .modal > h4:first-child { margin: calc(-1 * var(--sp-4)) calc(-1 * var(--sp-4)) var(--sp-3); padding: var(--sp-3) var(--sp-4); }
 	#modal_overlay > .modal .cbi-page-actions, #modal_overlay > .modal > .right, #modal_overlay > .modal > .button-row {
@@ -3620,9 +3621,13 @@ body[data-page="admin-system-filemanager"] .sort-button { border-color: var(--li
 }
 
 /* touch, at any width: 16px text in fields (iOS zooms below that),
+   keep login & focused fields clear of the mobile virtual keyboard,
    bigger check marks, a little more air between rows */
 @media (pointer: coarse), (max-width: 720px) {
-	.vt-main input, .vt-main select, .vt-main textarea:not([readonly]), .cbi-dropdown:not(.btn, .cbi-button), .modal input, .modal select { font-size: 16px !important; }
+	.vt-main input, .vt-main select, .vt-main textarea:not([readonly]), .cbi-dropdown:not(.btn, .cbi-button), .modal input, .modal select, .vt-field input { font-size: 16px !important; }
+	.vt-field input, .vt-main input, .vt-main select, .vt-main textarea, .modal input, .modal select, .modal textarea { scroll-margin-top: 24px; scroll-margin-bottom: 140px; }
+	.vt-login-page { align-items: flex-start; padding-top: clamp(20px, 8dvh, 64px); }
+	.vt-login { margin: 0 auto; }
 }
 @media (pointer: coarse) {
 	input[type="checkbox"], input[type="radio"] { width: 20px; height: 20px; }

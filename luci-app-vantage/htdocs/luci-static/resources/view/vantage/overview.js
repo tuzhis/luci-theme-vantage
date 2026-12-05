@@ -150,7 +150,6 @@ var UPNP_ROWS = 6;                    /* maps the tile lists before "+n more" */
 var UPNP_WAIT_MS = 2 * 1000;
 var PROXY_MS = 10 * 1000;
 var PROXY_WAIT_MS = 2 * 1000;
-var LUCI_PROXYGUARD = [ 'admin', 'services', 'proxyguard' ];
 /* Provider tiles (#129): tiles another package fills with data, never
    with markup or script. A provider is the ubus object vantage.tile.<id>
    (id: a-z, 1-7 letters) of that package, with one method, status, which
@@ -1525,7 +1524,7 @@ return view.extend({
 		var self = this, tgt = target || 'all';
 		if (this.splitCheckCall || this.splitOff) return Promise.resolve(null);
 		this.st.splitBusy = tgt;
-		if (this.m && this.m.split) this.paintSplit();
+		if (this.m && this.hero) { this.paintHero(); this.paintSplit(); }
 		this.splitCheckCall = callProxyCheck(tgt).then(function(v) {
 			self.splitCheckCall = null;
 			self.st.splitBusy = null;
@@ -1535,12 +1534,12 @@ return view.extend({
 				self.splitLast = { reply: merged, at: Date.now() };
 				if (merged.available) self.st.splitSeen = true;
 			}
-			if (self.m && self.m.split) self.paintSplit();
+			if (self.m && self.hero) { self.paintHero(); self.paintSplit(); self.scheduleWires(); self.scheduleLayout(); }
 			return v;
 		}, function() {
 			self.splitCheckCall = null;
 			self.st.splitBusy = null;
-			if (self.m && self.m.split) self.paintSplit();
+			if (self.m && self.hero) { self.paintHero(); self.paintSplit(); }
 			return null;
 		});
 		return this.splitCheckCall;
@@ -2206,6 +2205,18 @@ return view.extend({
 			}
 		}
 		m.split = st.splitSeen === true;
+	},
+
+	splitChecks: function() {
+		return this.st && this.st.split && this.st.split.checks ? this.st.split.checks : null;
+	},
+
+	hasDistinctOverseas: function() {
+		var c = this.splitChecks();
+		if (!c || !c.overseas || !c.overseas.ok || !c.overseas.ip) return false;
+		if (c.overseas_distinct === false) return false;
+		var ifaces = c.ifaces || {}, ovIp = c.overseas.ip;
+		return !Object.keys(ifaces).some(function(k) { return ifaces[k] && ifaces[k].ok && ifaces[k].ip === ovIp; });
 	},
 
 	/* The named devices in neither list (the model's offline), with what
@@ -3681,28 +3692,18 @@ return view.extend({
 	/* ------------------------------------------------------------- hero */
 
 	buildHero: function() {
-		var self = this, el = this.el;
+		var el = this.el;
 		el.path = E('div', { 'class': 'vt-path' });
 		el.wires = svgRoot('vt-wires', '0 0 10 10');
 		/* the flowing dots: small elements moved with transform */
 		el.flows = E('div', { 'class': 'vt-flows', 'aria-hidden': 'true' });
 		el.path.appendChild(el.wires);
 		el.path.appendChild(el.flows);
-		el.heroSplit = E('div', {
-			'class': 'vt-split vt-hero-split',
-			'hidden': true,
-			'click': function(ev) {
-				var t = ev.target && ev.target.closest ? ev.target.closest('[data-split-target]') : null;
-				var tgt = t && t.getAttribute('data-split-target');
-				if (tgt) self.triggerSplitCheck(tgt);
-			}
-		});
 		this.wireMap = Object.create(null);
 		this.hero = null;
 		var tile = this.foldable('hero', E('section', { 'class': 'vt-tile vt-hero', 'aria-label': _('Network path') }, [
 			tileHead('pulse', _('Network path'), [ this.foldButton('hero', _('Show or hide the network path')) ]),
-			el.path,
-			el.heroSplit
+			el.path
 		]));
 		/* packets or stars behind the path, moved by the uplink's rate */
 		this.backdrop = backdrop.mount(tile, el.path, lowPower() ? 'none' : this.backdropStyle, { external: true, unfocused: movesUnfocused });
@@ -3712,10 +3713,22 @@ return view.extend({
 	/* the nodes the path shows: rebuilt only when this changes (a radio,
 	   SSID, network or wired port comes or goes); a poll updates text in
 	   place */
+	hasProxyGuardActive: function() {
+		var s = this.st && this.st.split;
+		if (!s || !this.m || !this.m.split) return false;
+		var pg = s.proxyguard;
+		return !!(pg && (pg.active != null ? pg.active : (pg.enabled && pg.running)) && Array.isArray(s.selectors) && s.selectors.length);
+	},
+
+	hasProxyNode: function() {
+		return this.hasProxyGuardActive();
+	},
+
 	heroKey: function() {
 		/* an SSID node by its interface, 's:' before it: never the wired node's 'w' */
 		var m = this.m, aps = this.aps().map(function(a) { return a.id + (a.parent ? '<' + a.parent.id : '') + '=' + a.nodes.map(function(n) { return 's:' + n.id; }).concat(a.wired ? [ 'w' ] : []).join(','); }).join(';');
-		var tail = (this.pathForm === 'compact' ? '\ncompact' : '') + '\nwired=' + this.wiredPorts().join(',') + '\nlines=' + this.extraLines().map(function(x) { return x.iface; }).join(',') + (aps ? '\naps=' + aps : '') + this.portIconKey();
+		var ovCard = (this.hasDistinctOverseas() || this.hasProxyNode()) ? '\nov=1' : '';
+		var tail = (this.pathForm === 'compact' ? '\ncompact' : '') + '\nwired=' + this.wiredPorts().join(',') + '\nlines=' + this.extraLines().map(function(x) { return x.iface; }).join(',') + ovCard + (aps ? '\naps=' + aps : '') + this.portIconKey();
 		/* a network that leads to its own port (ownPorts) is another tree */
 		var own = m.wired ? this.ownPorts() : null;
 		if (m.wired) return 'w\n' + this.pathNets().map(function(n) { return n.name + (own[n.name] ? '>' + own[n.name] : ''); }).join('\n') + tail;
@@ -3905,32 +3918,79 @@ return view.extend({
 		/* more than one line to the internet: each by its interface, the
 		   main one (the default route the kernel takes) marked */
 		var extra = this.extraLines();
-		h.gwKicker = span(extra.length ? 'vt-node-name' : 'vt-node-kicker'); h.gwTitle = span('vt-node-title'); h.gwSub = span('vt-node-sub');
-		h.gwTag = extra.length ? E('span', { 'class': 'vt-node-tag' }, [ _('default route') ]) : null;
+		var ovShown = this.hasDistinctOverseas();
+		var pgShown = this.hasProxyNode();
+		var hasOvCard = ovShown || pgShown;
+		var multiCol1 = extra.length > 0 || hasOvCard;
+		h.gwKicker = span(multiCol1 ? 'vt-node-name' : 'vt-node-kicker'); h.gwTitle = span('vt-node-title'); h.gwSub = span('vt-node-sub');
+		h.gwTag = multiCol1 ? E('span', { 'class': 'vt-node-tag' }, [ _('default route') ]) : null;
+		h.gwMs = E('span', { 'class': 'vt-node-tag vt-node-ms', 'hidden': '' });
 		h.gw = E('button', { 'type': 'button', 'class': 'vt-node vt-node-gw', 'click': function() { self.openDrawer('uplink', ''); } }, [
 			E('span', { 'class': 'vt-node-ico' }, [ icon('globe') ]),
 			E('span', { 'class': 'vt-node-body' }, [
-				h.gwTag ? E('span', { 'class': 'vt-node-kicker vt-node-kicker-tag' }, [ h.gwKicker, h.gwTag ]) : h.gwKicker,
+				E('span', { 'class': 'vt-node-kicker vt-node-kicker-tag' }, (h.gwTag ? [ h.gwKicker, h.gwTag, h.gwMs ] : [ h.gwKicker, h.gwMs ])),
 				h.gwTitle, h.gwSub
 			])
 		]);
 		h.lines = extra.map(function(x) {
 			/* its rates as two items, so a narrow node wraps them rather than cut them */
-			var ln = { id: x.iface, kicker: span('vt-node-name'), title: span('vt-node-title'), dn: E('span'), up: E('span') };
+			var ln = { id: x.iface, kicker: span('vt-node-name'), ms: E('span', { 'class': 'vt-node-tag vt-node-ms', 'hidden': '' }), title: span('vt-node-title'), geo: E('span', { 'class': 'vt-node-sub', 'hidden': '' }), dn: E('span'), up: E('span') };
 			ln.el = E('button', { 'type': 'button', 'class': 'vt-node vt-node-gw vt-node-line', 'click': function() { self.openDrawer('uplink', ln.id); } }, [
 				E('span', { 'class': 'vt-node-ico' }, [ icon('globe') ]),
-				E('span', { 'class': 'vt-node-body' }, [ E('span', { 'class': 'vt-node-kicker' }, [ ln.kicker ]), ln.title, E('span', { 'class': 'vt-node-sub vt-node-rates vt-tn' }, [ ln.dn, ln.up ]) ])
+				E('span', { 'class': 'vt-node-body' }, [ E('span', { 'class': 'vt-node-kicker vt-node-kicker-tag' }, [ ln.kicker, ln.ms ]), ln.title, ln.geo, E('span', { 'class': 'vt-node-sub vt-node-rates vt-tn' }, [ ln.dn, ln.up ]) ])
 			]);
 			return ln;
 		});
-		h.linesEl = extra.length ? E('div', { 'class': 'vt-lines' }, h.lines.map(function(ln) { return ln.el; })) : null;
+		h.overseas = hasOvCard ? {
+			id: ':overseas',
+			kicker: span('vt-node-name'),
+			tag: span('vt-node-tag'),
+			ms: E('span', { 'class': 'vt-node-tag vt-node-ms', 'hidden': '' }),
+			refresh: E('button', {
+				'type': 'button',
+				'class': 'vt-pg-recheck',
+				'data-split-target': 'all',
+				'title': _('Recheck')
+			}, [ '↻' ]),
+			title: span('vt-node-title'),
+			sub: span('vt-node-sub'),
+			rules: E('div', { 'class': 'vt-pg-rules', 'hidden': '' }),
+			probes: E('div', { 'class': 'vt-pg-probes', 'hidden': '' })
+		} : null;
+		if (h.overseas) {
+			h.overseas.el = E('div', {
+				'class': 'vt-node vt-node-gw vt-node-line vt-node-overseas',
+				'click': function(ev) {
+					var t = ev.target && ev.target.closest ? ev.target.closest('[data-split-target]') : null;
+					var tgt = t && t.getAttribute('data-split-target');
+					if (tgt) {
+						ev.stopPropagation();
+						self.triggerSplitCheck(tgt);
+					} else {
+						self.triggerSplitCheck(self.hasDistinctOverseas() ? 'overseas' : 'proxyguard');
+					}
+				}
+			}, [
+				E('span', { 'class': 'vt-node-ico' }, [ icon('globe') ]),
+				E('span', { 'class': 'vt-node-body' }, [
+					E('span', { 'class': 'vt-node-kicker vt-node-kicker-tag vt-pg-head' }, [ h.overseas.kicker, h.overseas.tag, h.overseas.ms, h.overseas.refresh ]),
+					h.overseas.title,
+					h.overseas.sub,
+					h.overseas.rules,
+					h.overseas.probes
+				])
+			]);
+		}
+		var lineEls = h.lines.map(function(ln) { return ln.el; });
+		if (h.overseas) lineEls.push(h.overseas.el);
+		h.linesEl = lineEls.length ? E('div', { 'class': 'vt-lines' }, lineEls) : null;
 		/* paired access points: their branches and the rows at the ends
 		   need the room (app.css, all under vt-path-mesh: without one the
 		   path is as it was). On an access point the others are its
 		   siblings, wired from the gateway, this device's node at the top */
 		var mesh = this.aps().length > 0, sib = mesh && !(m.uplink && m.uplink.isWan);
 		h.compact = this.pathForm === 'compact';
-		setClass(path, 'vt-path' + (extra.length ? ' vt-path-lines' : '') + (mesh ? ' vt-path-mesh' : '') + (sib ? ' vt-path-sib' : '') + (h.compact ? ' vt-path-compact' : ''));
+		setClass(path, 'vt-path' + (lineEls.length ? ' vt-path-lines' : '') + (mesh ? ' vt-path-mesh' : '') + (sib ? ' vt-path-sib' : '') + (h.compact ? ' vt-path-compact' : ''));
 
 		h.dnVal = E('b'); h.dnUnit = E('small'); h.upVal = E('b'); h.upUnit = E('small'); h.linkMeta = span('vt-link-meta');
 		/* a full-tunnel VPN over the line: named on the link it runs through */
@@ -3954,6 +4014,7 @@ return view.extend({
 		h.branches = E('div', { 'class': 'vt-branches' });
 		h.watch = [ path, h.gw, h.link, h.ap, h.branches ];
 		h.lines.forEach(function(ln) { h.watch.push(ln.el); });
+		if (h.overseas) h.watch.push(h.overseas.el);
 		/* a port with wired hosts: the Wired node's, or a network's own,
 		   whose traffic is the network's, on the node it hangs from */
 		function portNode(p, own) {
@@ -4096,13 +4157,24 @@ return view.extend({
 		   tooltip and the details. A device on its gateway's own network
 		   (an access point: one line, not a WAN) shows the gateway as
 		   before, and its own address stays on its node. */
+		var checks = this.splitChecks();
+		var gwExit = (checks && checks.ifaces && up && up.iface && (up.isWan || h.lines.length)) ? checks.ifaces[up.iface] : null;
 		var own = up && (h.lines.length || up.isWan) ? lineAddr(up) : null;
 		var probe = up && up.dns.length ? _('DNS %s').format(up.dns[0]) : _('Reachability not probed');
-		txt(h.gwKicker, h.lines.length && up ? up.iface : up && up.isWan ? _('Internet') : _('Gateway'));
-		txt(h.gwTitle, own || gwName || (up && up.gateway ? up.gateway : up && up.defaultRoute ? up.l3dev : _('No default route', 'vantage')));
-		txt(h.gwSub, own ? gwName || probe : gwName ? up.gateway : probe);
-		if (own && up.gateway) setTitle(h.gw, _('Gateway %s').format(up.gateway));
-		else if (h.gw.getAttribute('title') != null) h.gw.removeAttribute('title');
+		txt(h.gwKicker, (h.lines.length || (up && up.isWan && (gwExit && gwExit.ok || h.overseas))) && up ? up.iface : up && up.isWan ? _('Internet') : _('Gateway'));
+		if (gwExit && gwExit.ok && gwExit.ip) {
+			txt(h.gwTitle, gwExit.ip);
+			txt(h.gwSub, [ gwExit.geo, own || gwName ].filter(Boolean).join(' · ') || probe);
+			txt(h.gwMs, gwExit.ms != null ? gwExit.ms + ' ms' : '');
+			if (h.gwMs) h.gwMs.hidden = gwExit.ms == null;
+			setTitle(h.gw, [ up && up.iface, gwExit.ip, own ? up.iface + ' ' + own : null, up && up.gateway ? _('Gateway %s').format(up.gateway) : null ].filter(Boolean).join(' · '));
+		} else {
+			txt(h.gwTitle, own || gwName || (up && up.gateway ? up.gateway : up && up.defaultRoute ? up.l3dev : _('No default route', 'vantage')));
+			txt(h.gwSub, own ? gwName || probe : gwName ? up.gateway : probe);
+			if (h.gwMs) h.gwMs.hidden = true;
+			if (own && up.gateway) setTitle(h.gw, _('Gateway %s').format(up.gateway));
+			else if (h.gw.getAttribute('title') != null) h.gw.removeAttribute('title');
+		}
 
 		txt(h.dnVal, upR ? fmt.bitsParts(upR.rx).v : fmt.DASH);
 		txt(h.dnUnit, upR ? fmt.bitsParts(upR.rx).u : '');
@@ -4133,16 +4205,45 @@ return view.extend({
 			var x = lines[ln.id], r = x ? model.lineRate(x, st.devRates) : null;
 			if (!x) return;
 			var addr = lineAddr(x);
-			setTitle(ln.el, [ x.iface, x.dev, x.speed ? model.speedLabel(x.speed) : null, addr && x.gateway ? _('Gateway %s').format(x.gateway) : null ].filter(Boolean).join(' · '));
+			var lx = checks && checks.ifaces ? checks.ifaces[x.iface] : null;
 			setClass(ln.el, 'vt-node vt-node-gw vt-node-line' + (x.carrier === false ? ' vt-node-off' : ''));
 			txt(ln.kicker, x.iface);
-			txt(ln.title, addr || x.gateway || x.l3dev);
+			if (lx && lx.ok && lx.ip) {
+				txt(ln.title, lx.ip);
+				var geoText = [ lx.geo, addr ].filter(Boolean).join(' · ');
+				txt(ln.geo, geoText);
+				ln.geo.hidden = !geoText;
+				txt(ln.ms, lx.ms != null ? lx.ms + ' ms' : '');
+				ln.ms.hidden = lx.ms == null;
+				setTitle(ln.el, [ x.iface, lx.ip, lx.geo, x.dev, x.speed ? model.speedLabel(x.speed) : null, addr, x.gateway ? _('Gateway %s').format(x.gateway) : null ].filter(Boolean).join(' · '));
+			} else {
+				txt(ln.title, addr || x.gateway || x.l3dev);
+				ln.geo.hidden = true;
+				ln.ms.hidden = true;
+				setTitle(ln.el, [ x.iface, x.dev, x.speed ? model.speedLabel(x.speed) : null, addr && x.gateway ? _('Gateway %s').format(x.gateway) : null ].filter(Boolean).join(' · '));
+			}
 			var p = r && !(r.rx === 0 && r.tx === 0) ? fmt.rateParts(r.rx, r.tx) : null;
 			txt(ln.dn, p ? '↓ ' + p.dn : r ? _('idle') : fmt.DASH);
 			txt(ln.up, p ? '↑ ' + p.up + (p.unit ? ' ' + p.unit : '') : '');
 			ln.active = !!(r && r.rx + r.tx > 50e3);
 			ln.rate = r ? r.rx + r.tx : 0;
 		});
+		if (h.overseas) {
+			var ov = checks && checks.overseas;
+			var showOvIp = this.hasDistinctOverseas();
+			var pgActive = this.hasProxyGuardActive();
+			txt(h.overseas.kicker, showOvIp ? _('Overseas exit') : (pgActive ? 'ProxyGuard' : _('Connectivity')));
+			var ovTag = showOvIp && ov && ov.ok ? [ ov.country_code, ov.colo ].filter(Boolean).join(' · ') : '';
+			txt(h.overseas.tag, ovTag);
+			h.overseas.tag.hidden = !ovTag;
+			txt(h.overseas.ms, showOvIp && ov && ov.ok && ov.ms != null ? ov.ms + ' ms' : '');
+			h.overseas.ms.hidden = !(showOvIp && ov && ov.ok && ov.ms != null);
+			txt(h.overseas.title, showOvIp ? (ov.ip || fmt.DASH) : '');
+			h.overseas.title.hidden = !showOvIp;
+			var ovSub = showOvIp && ov && ov.ok ? [ ov.geo, ov.isp && (!ov.geo || ov.geo.indexOf(ov.isp) < 0) ? ov.isp : null ].filter(Boolean).join(' · ') : '';
+			txt(h.overseas.sub, ovSub);
+			h.overseas.sub.hidden = !ovSub;
+		}
 
 		if (m.wired) {
 			var nets = Object.create(null);
@@ -4456,6 +4557,7 @@ return view.extend({
 		h.radios.forEach(function(b) { if (b.ap) peer[b.apId] = b.el; });
 		out.push({ key: 'gw', from: h.gw, to: h.ap, active: h.upActive, speed: wires.speed(h.upRate), main: true, tunnel: !!(this.m && this.m.uplink && this.m.uplink.tunnel) });
 		h.lines.forEach(function(ln, k) { out.push({ key: 'l:' + ln.id, from: ln.el, to: h.ap, active: ln.active, speed: wires.speed(ln.rate), line: k }); });
+		if (h.overseas) out.push({ key: 'l::overseas', from: h.overseas.el, to: h.ap, active: h.upActive, speed: 1, line: h.lines.length });
 		h.radios.forEach(function(b) {
 			/* one plugged into another paired one: from that one, down its
 			   left side as its own SSIDs' wires go when stacked. On an
@@ -5910,69 +6012,51 @@ return view.extend({
 		if (btn) btn.focus();
 	},
 
-	/* ---------------------------------------------------- egress / proxyguard inside hero */
+	/* ---------------------------------------------------- ProxyGuard & probes inside Overseas exit node */
 
 	paintSplit: function() {
-		var el = this.el;
-		if (!el.heroSplit) return;
-		var show = !!(this.m && this.m.split);
-		el.heroSplit.hidden = !show;
-		if (this.heroSplitShown !== show) {
-			this.heroSplitShown = show;
-			if (this.held) delete this.held.hero;
-			this.scheduleLayout();
-		}
-		if (!show) return;
-
-		var self = this, s = this.st.split, busy = this.st.splitBusy;
+		var h = this.hero, ovEl = h && h.overseas;
+		if (!ovEl) return;
+		var s = this.st.split, busy = this.st.splitBusy;
 		var checks = s && s.checks ? s.checks : null;
-		var cn = checks && checks.cn, ov = checks && checks.overseas, probes = checks && checks.probes;
+		var probes = checks && checks.probes;
+		var pg = s && s.proxyguard;
 
-		var badgeText = _('Not tested'), badgeTone = 'muted';
-		if (busy) {
-			badgeText = _('Checking…'); badgeTone = 'muted';
-		} else if (checks) {
-			if (checks.split === 'split') { badgeText = _('Split active'); badgeTone = 'ok'; }
-			else if (checks.split === 'same') { badgeText = _('Direct / Same IP'); badgeTone = 'warn'; }
-			else if (checks.split === 'partial') { badgeText = _('Partial reachability'); badgeTone = 'warn'; }
-			else { badgeText = _('Check failed'); badgeTone = 'err'; }
-		}
-
-		function probeTone(p) {
-			if (!p || !p.ok || p.ms == null) return 'err';
-			if (p.ms < 1000) return 'ok';
-			if (p.ms < 2000) return 'warn';
+		function delayTone(ms, ok) {
+			if (ok === false || ms == null) return 'err';
+			if (ms < 1000) return 'ok';
+			if (ms < 2000) return 'warn';
 			return 'err';
 		}
-		function ipCard(target, title, badge, info) {
-			var isBusy = busy === 'all' || busy === target;
-			var ok = info && info.ok && info.ip;
-			var ipText = isBusy ? _('Checking…') : (ok ? info.ip : (checks ? _('Unavailable') : fmt.DASH));
-			var sub = '';
-			if (!isBusy && ok) {
-				var parts = [];
-				if (info.geo) parts.push(info.geo);
-				if (info.isp && (!info.geo || info.geo.indexOf(info.isp) < 0)) parts.push(info.isp);
-				sub = parts.join(' · ');
-			}
-			var msText = !isBusy && ok && info.ms != null ? _('%s ms').format(fmt.count(info.ms)) : '';
-			return E('button', {
-				'type': 'button',
-				'class': 'vt-split-card' + (isBusy ? ' vt-split-busy' : '') + (checks && !isBusy && !ok ? ' vt-split-card-err' : ''),
-				'data-split-target': target,
-				'title': _('Click to recheck')
-			}, [
-				E('div', { 'class': 'vt-split-card-top' }, [
-					E('span', { 'class': 'vt-label' }, [ title ]),
-					badge ? pill(badge, ok ? 'muted' : (checks ? 'err' : 'muted')) : '',
-					msText ? E('span', { 'class': 'vt-hint vt-tn vt-split-ms' }, [ msText ]) : ''
-				]),
-				E('div', { 'class': 'vt-split-ip vt-mono vt-tn' }, [ ipText ]),
-				sub ? E('div', { 'class': 'vt-split-sub' }, [ sub ]) : E('div', { 'class': 'vt-split-sub vt-hint' }, [ isBusy ? _('Resolving exit…') : (checks ? _('Click to retry') : _('Waiting for probe')) ])
-			]);
-		}
 
-		var ovBadge = ov && ov.ok ? [ ov.country_code, ov.colo ].filter(Boolean).join(' · ') : '';
+		ovEl.refresh.disabled = !!busy;
+		ovEl.refresh.classList.toggle('vt-split-busy', !!busy);
+		setTitle(ovEl.refresh, checks && checks.at ? _('Checked %s').format(fmt.ago((checks.age_s || 0) * 1000)) + ' · ' + _('Click to recheck') : _('Recheck'));
+
+		var ruleNodes = [];
+		if (this.hasProxyGuardActive()) {
+			s.selectors.forEach(function(sel) {
+				var isBusy = busy === 'all' || busy === 'proxyguard';
+				var stateTone = sel.mode === 'target' ? 'ok' : sel.mode === 'fallback' ? 'warn' : 'off';
+				var dotCls = 'vt-status' + (stateTone === 'off' ? ' vt-status-off' : stateTone !== 'ok' ? ' vt-status-' + stateTone : '');
+				var labelName = sel.name || sel.selector;
+				var nowStr = sel.now || fmt.DASH;
+				var tip = [ sel.selector, sel.target ? _('Target: %s').format(sel.target) : '', sel.fallback ? _('Fallback: %s').format(sel.fallback) : '', _('Click to recheck') ].filter(Boolean).join(' · ');
+				ruleNodes.push(E('button', {
+					'type': 'button',
+					'class': 'vt-pg-chip' + (isBusy ? ' vt-split-busy' : ''),
+					'data-split-target': 'proxyguard',
+					'title': tip
+				}, [
+					E('span', { 'class': dotCls }),
+					E('span', { 'class': 'vt-pg-chip-name' }, [ labelName + '：' ]),
+					E('span', { 'class': 'vt-pg-chip-val' }, [ nowStr ])
+				]));
+			});
+		}
+		ovEl.rules.hidden = !ruleNodes.length;
+		patch(ovEl.rules, ruleNodes);
+
 		var probeDefs = [
 			{ id: 'baidu', name: _('Baidu') },
 			{ id: 'google', name: _('Google') },
@@ -5981,74 +6065,23 @@ return view.extend({
 		var probeNodes = probeDefs.map(function(d) {
 			var p = probes ? probes[d.id] : null;
 			var isBusy = busy === 'all' || busy === d.id;
-			var tone = isBusy ? 'off' : (p ? probeTone(p) : 'off');
-			var val = isBusy ? _('Checking…') : (p ? (p.ok && p.ms != null ? _('%s ms').format(fmt.count(p.ms)) : _('Timeout')) : fmt.DASH);
+			var tone = isBusy ? 'off' : (p ? delayTone(p.ms, p.ok) : 'off');
+			var val = isBusy ? '…' : (p ? (p.ok && p.ms != null ? _('%s ms').format(fmt.count(p.ms)) : _('Timeout')) : fmt.DASH);
 			var dotCls = 'vt-status' + (tone === 'off' ? ' vt-status-off' : tone !== 'ok' ? ' vt-status-' + tone : '');
 			var codeStr = !isBusy && p && p.code ? 'HTTP ' + p.code : '';
 			return E('button', {
 				'type': 'button',
-				'class': 'vt-split-probe vt-split-probe-' + tone + (isBusy ? ' vt-split-busy' : ''),
+				'class': 'vt-pg-probe vt-pg-tone-' + tone + (isBusy ? ' vt-split-busy' : ''),
 				'data-split-target': d.id,
 				'title': [ d.name, codeStr, _('Click to recheck') ].filter(Boolean).join(' · ')
 			}, [
 				E('span', { 'class': dotCls }),
-				E('span', { 'class': 'vt-split-probe-name' }, [ d.name ]),
-				codeStr ? E('span', { 'class': 'vt-split-probe-code vt-tn' }, [ codeStr ]) : '',
-				E('span', { 'class': 'vt-split-probe-ms vt-tn' }, [ val ])
+				E('span', { 'class': 'vt-pg-probe-name' }, [ d.name ]),
+				E('span', { 'class': 'vt-pg-ms vt-tn' }, [ val ])
 			]);
 		});
-
-		var pg = s && s.proxyguard;
-		var pgItems = [];
-		if (pg && pg.present) {
-			pgItems.push(E('span', { 'class': 'vt-split-eng' }, [
-				E('span', { 'class': 'vt-status' + (pg.running ? '' : ' vt-status-err') }),
-				E('span', {}, [ 'ProxyGuard' ])
-			]));
-			if (Array.isArray(s.selectors) && s.selectors.length) {
-				s.selectors.forEach(function(sel) {
-					var tone = sel.mode === 'target' ? 'ok' : sel.mode === 'fallback' ? 'warn' : 'muted';
-					var nowStr = sel.now || fmt.DASH;
-					var label = sel.mode === 'fallback'
-						? (sel.name || sel.selector) + ': ' + nowStr + ' (' + _('Fallback') + ')'
-						: (sel.name || sel.selector) + ': ' + nowStr;
-					var tip = [ sel.selector, sel.target ? _('Target: %s').format(sel.target) : '', sel.fallback ? _('Fallback: %s').format(sel.fallback) : '' ].filter(Boolean).join(' · ');
-					pgItems.push(pill(label, tone, tip));
-				});
-			} else {
-				pgItems.push(E('span', { 'class': 'vt-hint' }, [ pg.enabled ? _('No active rule') : _('Disabled') ]));
-			}
-		}
-
-		var ageText = checks && checks.at ? _('Checked %s').format(fmt.ago((checks.age_s || 0) * 1000)) : _('Click any item to check');
-		var pgLink = hasPage(LUCI_PROXYGUARD) ? pageLink(LUCI_PROXYGUARD, _('ProxyGuard')) : '';
-
-		patch(el.heroSplit, [
-			E('div', { 'class': 'vt-split-grid' }, [
-				ipCard('cn', _('Domestic exit'), 'CN', cn),
-				ipCard('overseas', _('Overseas exit'), ovBadge || 'PROXY', ov),
-				E('div', { 'class': 'vt-split-card vt-split-probes-card' }, [
-					E('div', { 'class': 'vt-split-card-top' }, [
-						E('span', { 'class': 'vt-label' }, [ _('Connectivity') ]),
-						pill(badgeText, badgeTone)
-					]),
-					E('div', { 'class': 'vt-split-probes' }, probeNodes)
-				])
-			]),
-			E('div', { 'class': 'vt-split-foot' }, [
-				E('div', { 'class': 'vt-split-selectors' }, pgItems),
-				E('div', { 'class': 'vt-split-actions' }, [
-					E('span', { 'class': 'vt-hint vt-tn' }, [ ageText ]),
-					pgLink,
-					E('button', {
-						'type': 'button',
-						'class': 'vt-btn vt-split-btn',
-						'disabled': busy ? 'disabled' : null,
-						'click': function() { self.triggerSplitCheck('all'); }
-					}, [ busy === 'all' ? _('Checking…') : _('Recheck') ])
-				])
-			])
-		]);
+		ovEl.probes.hidden = !(probes || busy);
+		patch(ovEl.probes, probeNodes);
 	},
 
 	/* ------------------------------------------------------------ ports */

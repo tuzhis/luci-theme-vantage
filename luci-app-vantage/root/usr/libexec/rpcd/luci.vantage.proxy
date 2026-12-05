@@ -1,6 +1,6 @@
 #!/usr/bin/ucode -S
-// luci-app-vantage: split exit IP, Passwall-style connectivity checks
-// (Baidu / Google / GitHub), and generic ProxyGuard rule switching state.
+// luci-app-vantage: per-WAN/WWAN public egress IP, distinct overseas exit IP,
+// Passwall-style connectivity probes, and ProxyGuard multi-group switch + delay.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { stdin, open, popen, access, lstat, mkdir, chmod, readfile, writefile, rename } from 'fs';
@@ -13,15 +13,17 @@ const CACHE_FILE = DIR + '/cache.json';
 const CACHE_TMP = DIR + '/cache.json.tmp';
 const CURL_CFG = DIR + '/clash.curl';
 const CURL = '/usr/bin/curl';
+const MWAN3_WRAP = '/lib/mwan3/libwrap_mwan3_sockopt.so.1.0';
 
 const CACHE_MAX = 65536;
 const STALE_S = 120;
-const ALLOWED_TARGETS = [ 'all', 'cn', 'overseas', 'baidu', 'google', 'github' ];
+const ALLOWED_TARGETS = [ 'all', 'cn', 'overseas', 'proxyguard', 'baidu', 'google', 'github' ];
 
 const RE_IPV4 = /^([0-9]{1,3}\.){3}[0-9]{1,3}$/;
 const RE_IPV6 = /^[0-9a-fA-F:]{3,45}$/;
 const RE_CLASH_LOCAL = /^http:\/\/(127\.0\.0\.1|localhost):([0-9]{1,5})$/;
 const RE_PORT = /^[0-9]{1,5}$/;
+const RE_IFACE = /^[A-Za-z0-9_.-]{1,32}$/;
 
 function dir_ok() {
 	let st = lstat(DIR);
@@ -93,6 +95,68 @@ function read_pipe(p, limit) {
 	return out;
 }
 
+function url_encode(s) {
+	if (type(s) != 'string')
+		return '';
+	let out = '';
+	for (let i = 0; i < length(s); i++) {
+		let b = ord(s, i);
+		if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126)
+			out += chr(b);
+		else
+			out += sprintf('%%%02X', b);
+	}
+	return out;
+}
+
+function format_isp(isp) {
+	if (type(isp) != 'string' || !length(isp))
+		return '';
+	let s = trim(isp);
+	if (match(s, /chinanet|china telecom/i))
+		return '电信';
+	if (match(s, /unicom/i))
+		return '联通';
+	if (match(s, /mobile|cmnet/i))
+		return '移动';
+	return s;
+}
+
+function lookup_ip_geo(ip) {
+	if (!match(ip, RE_IPV4) && !match(ip, RE_IPV6))
+		return '';
+	let hg = popen(CURL + " -4 -s -m 3 'http://ip-api.com/json/" + ip + "?fields=status,country,regionName,city,isp&lang=zh-CN'", 'r');
+	if (!hg)
+		return '';
+	let gout = read_pipe(hg, 4096);
+	let grc = hg.close();
+	let gj = (grc === 0) ? safe_json(gout) : null;
+	if (!gj || gj.status != 'success')
+		return '';
+	let gp = [];
+	if (gj.country) push(gp, gj.country);
+	if (gj.regionName && gj.regionName != gj.country) push(gp, gj.regionName);
+	if (gj.city && gj.city != gj.regionName && gj.city != gj.country) push(gp, gj.city);
+	let isp = format_isp(gj.isp);
+	if (isp) push(gp, isp);
+	return join(' ', gp);
+}
+
+function lookup_cn_geo(ip) {
+	if (!match(ip, RE_IPV4))
+		return '';
+	let hb = popen(CURL + " -4 -s -m 3 'https://opendata.baidu.com/api.php?query=" + ip + "&co=&resource_id=6006&oe=utf8'", 'r');
+	if (hb) {
+		let bout = read_pipe(hb, 8192);
+		let brc = hb.close();
+		let bj = (brc === 0) ? safe_json(bout) : null;
+		let loc = (bj && bj.status == '0' && type(bj.data) == 'array' && length(bj.data) > 0) ? bj.data[0]?.location : null;
+		if (type(loc) == 'string' && length(loc) > 0)
+			return trim(replace(loc, /[ \t]+/g, ' '));
+	}
+	return lookup_ip_geo(ip);
+}
+
 function validate_clash_url(u) {
 	if (type(u) != 'string')
 		return null;
@@ -114,29 +178,92 @@ function service_running(svcs, name) {
 	return false;
 }
 
-function read_proxyguard_state() {
+function discover_uplinks(ub, ctx) {
+	let dump = ub ? ub.call('network.interface', 'dump') : null;
+	let ifaces = type(dump?.interface) == 'array' ? dump.interface : [];
+	let has_mwan3_wrap = access(MWAN3_WRAP, 'r') && ctx.load('mwan3');
+	let mmx_default = has_mwan3_wrap ? (ctx.get('mwan3', 'globals', 'mmx_default') || '0x3f00') : null;
+	if (mmx_default && !match(mmx_default, /^(0x)?[0-9a-fA-F]{1,8}$/))
+		mmx_default = '0x3f00';
+	let out = [];
+
+	for (let it in ifaces) {
+		if (it.up !== true || it.interface == 'loopback')
+			continue;
+		if (!match(it.interface, RE_IFACE))
+			continue;
+		let addrs = type(it['ipv4-address']) == 'array' ? it['ipv4-address'] : [];
+		if (!length(addrs))
+			continue;
+		let routes = type(it.route) == 'array' ? it.route : [];
+		let has_def4 = false;
+		let metric = 999999;
+		for (let r in routes) {
+			if (r.target == '0.0.0.0' && r.mask === 0) {
+				has_def4 = true;
+				if (type(r.metric) == 'int' && r.metric < metric)
+					metric = r.metric;
+			}
+		}
+		if (!has_def4)
+			continue;
+		let dev = (type(it.l3_device) == 'string' && match(it.l3_device, RE_IFACE)) ? it.l3_device : null;
+		let ip4 = (type(addrs[0]?.address) == 'string' && match(addrs[0].address, RE_IPV4)) ? addrs[0].address : null;
+		let use_mwan3 = has_mwan3_wrap && dev && ip4 && (ctx.get('mwan3', it.interface) == 'interface');
+		push(out, {
+			iface: it.interface,
+			dev: dev,
+			ip: ip4,
+			metric: metric,
+			use_mwan3: use_mwan3,
+			fwmark: mmx_default
+		});
+	}
+
+	sort(out, function(a, b) {
+		if (a.metric != b.metric)
+			return a.metric - b.metric;
+		return (a.iface < b.iface) ? -1 : (a.iface > b.iface ? 1 : 0);
+	});
+	return out;
+}
+
+function read_state() {
 	let ctx = cursor();
-	let pg_present = false, pg_enabled = false, pg_url = null, pg_secret = null, pg_rules = [];
+	let ub = connect();
+	let pg_present = false, pg_enabled = false, pg_active = false, pg_url = null, pg_secret = null, pg_check_url = null, pg_rules = [];
 	let socks_arg = '';
 
 	if (ctx.load('proxyguard')) {
 		pg_enabled = ctx.get('proxyguard', 'config', 'enabled') == '1';
 		pg_url = validate_clash_url(ctx.get('proxyguard', 'clash', 'api_url'));
 		pg_secret = ctx.get('proxyguard', 'clash', 'secret');
+		pg_check_url = ctx.get('proxyguard', 'common', 'network_check_url');
 		ctx.foreach('proxyguard', 'rule', function(s) {
 			if (s.enabled == '1' && type(s.selector) == 'string' && length(s.selector) > 0) {
+				let dom = null;
+				let curl_url = null;
+				if (type(s.check_target) == 'string') {
+					let um = match(s.check_target, /https?:\/\/([A-Za-z0-9.-]+)/);
+					if (um) dom = um[1];
+					if (match(s.check_target, /^https?:\/\//))
+						curl_url = s.check_target;
+				}
 				push(pg_rules, {
 					name: s.name || s.selector,
 					selector: s.selector,
+					domain: dom,
 					target: s.target || '',
-					fallback: s.fallback || ''
+					fallback: s.fallback || '',
+					check_type: s.check_type || '',
+					check_target: s.check_target || '',
+					curl_url: curl_url
 				});
 			}
 		});
 		pg_present = pg_enabled || pg_url != null || length(pg_rules) > 0;
 	}
 
-	// Optional Passwall local SOCKS compatibility when localhost_proxy=0
 	if (ctx.load('passwall')) {
 		let pw_en = ctx.get('passwall', '@global[0]', 'enabled') == '1';
 		let pw_local = ctx.get('passwall', '@global[0]', 'localhost_proxy') != '0';
@@ -150,13 +277,13 @@ function read_proxyguard_state() {
 		}
 	}
 
-	let ub = connect();
 	let svcs = ub ? ub.call('service', 'list') : null;
 	let pg_up = service_running(svcs, 'proxyguard');
+	let pg_can_query = pg_enabled && pg_up && length(pg_rules) > 0 && pg_url != null;
+	let uplinks = discover_uplinks(ub, ctx);
 
-	let selectors = [];
-	if (pg_present && pg_url && access(CURL, 'x') && dir_ok()) {
-		let hdr_cfg = '';
+	let hdr_cfg = '';
+	if (pg_can_query && access(CURL, 'x') && dir_ok()) {
 		if (type(pg_secret) == 'string' && length(pg_secret) > 0) {
 			let clean_secret = replace(replace(replace(pg_secret, '\r', ''), '\n', ''), '"', '\\"');
 			if (writefile(CURL_CFG, '-H "Authorization: Bearer ' + clean_secret + '"\n')) {
@@ -164,6 +291,10 @@ function read_proxyguard_state() {
 				hdr_cfg = ' -K ' + sh_quote(CURL_CFG);
 			}
 		}
+	}
+
+	let selectors = [];
+	if (pg_can_query && access(CURL, 'x')) {
 		let p = popen(CURL + ' -s -m 1' + hdr_cfg + ' ' + sh_quote(pg_url + '/proxies'), 'r');
 		if (p) {
 			let body = read_pipe(p, 262144);
@@ -181,30 +312,46 @@ function read_proxyguard_state() {
 						else if (r.fallback != '' && now == r.fallback)
 							mode = 'fallback';
 					}
+					let hist_delay = null;
+					let now_entry = now ? proxies[now] : null;
+					if (type(now_entry?.history) == 'array' && length(now_entry.history) > 0) {
+						let last_h = now_entry.history[length(now_entry.history) - 1];
+						if (type(last_h?.delay) == 'int' && last_h.delay > 0)
+							hist_delay = last_h.delay;
+					}
 					push(selectors, {
 						name: r.name,
+						domain: r.domain,
 						selector: r.selector,
 						now: now,
 						target: r.target,
 						fallback: r.fallback,
-						mode: mode
+						mode: mode,
+						delay_ms: hist_delay,
+						_check_url: r.curl_url
 					});
 				}
 			}
 		}
 	}
 
+	pg_active = pg_enabled && pg_up && length(selectors) > 0;
 	let has_curl = access(CURL, 'x');
 
 	return {
-		available: has_curl || pg_present,
+		available: has_curl || pg_active,
 		has_curl: has_curl,
 		proxyguard: {
 			present: pg_present,
 			enabled: pg_enabled,
-			running: pg_up
+			running: pg_up,
+			active: pg_active
 		},
 		selectors: selectors,
+		_uplinks: uplinks,
+		_clash_url: pg_url,
+		_hdr_cfg: hdr_cfg,
+		_pg_check_url: match(pg_check_url, /^https?:\/\//) ? pg_check_url : null,
 		_socks_arg: socks_arg
 	};
 }
@@ -254,6 +401,64 @@ function parse_cf_trace(raw) {
 	return { ip: ip, loc: loc, colo: colo, ms: p.ms };
 }
 
+function iface_curl_cmd(u) {
+	if (u.use_mwan3 && u.dev && u.ip)
+		return 'FAMILY=ipv4 DEVICE=' + u.dev + ' SRCIP=' + u.ip + ' FWMARK=' + (u.fwmark || '0x3f00') + ' LD_PRELOAD=' + MWAN3_WRAP + ' ' + CURL;
+	if (u.dev)
+		return CURL + ' --interface ' + u.dev;
+	return CURL;
+}
+
+function parse_ip_api(raw) {
+	let p = parse_time_tail(raw);
+	let gj = safe_json(p.body);
+	if (gj && gj.status == 'success' && type(gj.query) == 'string' && match(gj.query, RE_IPV4)) {
+		let gp = [];
+		if (gj.country) push(gp, gj.country);
+		if (gj.city && gj.city != gj.country) push(gp, gj.city);
+		if (gj.isp) push(gp, gj.isp);
+		return { ok: true, ip: gj.query, geo: join(' ', gp), ms: p.ms };
+	}
+	return null;
+}
+
+function merge_selector_delays(selectors, cached) {
+	let delays = type(cached?.delays) == 'object' ? cached.delays : {};
+	let out = [];
+	for (let sel in selectors) {
+		let d = delays[sel.selector];
+		let delay_ms = sel.delay_ms;
+		if (d != null && d.now == sel.now && type(d.ms) == 'int')
+			delay_ms = d.ms;
+		push(out, {
+			name: sel.name,
+			domain: sel.domain,
+			selector: sel.selector,
+			now: sel.now,
+			target: sel.target,
+			fallback: sel.fallback,
+			mode: sel.mode,
+			delay_ms: delay_ms
+		});
+	}
+	return out;
+}
+
+function apply_split_flags(c) {
+	let wan_ips = [];
+	if (type(c.ifaces) == 'object') {
+		for (let k in keys(c.ifaces)) {
+			if (c.ifaces[k]?.ok && c.ifaces[k]?.ip)
+				push(wan_ips, c.ifaces[k].ip);
+		}
+	}
+	if (c.overseas?.ok && c.overseas?.ip) {
+		c.overseas_distinct = (c.overseas?.country_code != 'CN') && (index(wan_ips, c.overseas.ip) < 0);
+	} else {
+		c.overseas_distinct = false;
+	}
+}
+
 function run_checks(target, st) {
 	if (!access(CURL, 'x'))
 		return { v: 1, error: 'no_curl' };
@@ -263,75 +468,122 @@ function run_checks(target, st) {
 
 	let lock = open(LOCK_FILE, 'a', 0600);
 	if (!lock || lock.lock('xn') !== true) {
+		let c = read_cache();
 		return {
 			v: 1,
 			busy: true,
-			checks: read_cache()
+			selectors: merge_selector_delays(st.selectors, c),
+			checks: c
 		};
 	}
 
 	let cached = read_cache() || {
 		at: 0,
-		cn: { ok: false, ip: null, geo: null, ms: null },
+		ifaces: {},
 		overseas: { ok: false, ip: null, geo: null, country_code: null, colo: null, isp: null, ms: null },
-		split: 'unknown',
+		overseas_distinct: false,
+		delays: {},
 		probes: {
 			baidu: { ok: false, code: 0, ms: null },
 			google: { ok: false, code: 0, ms: null },
 			github: { ok: false, code: 0, ms: null }
 		}
 	};
+	delete cached.cn;
+	delete cached.split;
+	cached.ifaces ??= {};
+	cached.delays ??= {};
+	cached.probes ??= {};
 
 	let socks = st._socks_arg || '';
-	let do_cn = (target == 'all' || target == 'cn');
+	let iface_only = null;
+	if (substr(target, 0, 6) == 'iface:')
+		iface_only = substr(target, 6);
+
+	let do_ifaces = (target == 'all' || target == 'cn' || iface_only != null);
 	let do_ov = (target == 'all' || target == 'overseas');
+	let do_pg = (target == 'all' || target == 'proxyguard');
 	let do_bd = (target == 'all' || target == 'baidu');
 	let do_gg = (target == 'all' || target == 'google');
 	let do_gh = (target == 'all' || target == 'github');
 
-	let h_cn = do_cn ? popen(CURL + " -4 -s -m 5 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' http://myip.ipip.net", 'r') : null;
+	let uplinks = st._uplinks || [];
+	let multi = length(uplinks) > 1;
+
 	let h_ov_ip = do_ov ? popen(CURL + " -4 -s -m 6" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://api.ipify.org", 'r') : null;
 	let h_ov_cf = do_ov ? popen(CURL + " -4 -s -m 6" + socks + " -w '\\n__VANTAGE_TIME:%{time_starttransfer}' https://www.cloudflare.com/cdn-cgi/trace", 'r') : null;
 	let h_bd = do_bd ? popen(CURL + " -4 -L --max-time 5 -o /dev/null -I -sk -w '%{http_code}:%{time_starttransfer}' https://www.baidu.com", 'r') : null;
 	let h_gg = do_gg ? popen(CURL + " -4 --max-time 6" + socks + " -o /dev/null -I -sk -w '%{http_code}:%{time_starttransfer}' https://www.google.com/generate_204", 'r') : null;
 	let h_gh = do_gh ? popen(CURL + " -4 --max-time 6" + socks + " -o /dev/null -I -sk -w '%{http_code}:%{time_starttransfer}' https://github.com", 'r') : null;
 
-	if (do_cn) {
-		let r = null;
-		if (h_cn) {
-			let out = read_pipe(h_cn, 8192);
-			let rc = h_cn.close();
-			if (rc === 0)
-				r = parse_cn_ipip(out);
+	// Probe ProxyGuard active selector node latencies concurrently via Clash API
+	let h_pg = [];
+	if (do_pg && st.proxyguard?.active && st._clash_url && length(st.selectors) > 0) {
+		for (let sel in st.selectors) {
+			if (!sel.now) continue;
+			let test_url = sel._check_url
+				|| ((sel.mode == 'fallback' || lc(sel.now) == 'direct')
+					? (st._pg_check_url || 'http://connectivitycheck.platform.hicloud.com/generate_204')
+					: 'http://www.gstatic.com/generate_204');
+			let req_url = st._clash_url + '/proxies/' + url_encode(sel.now) + '/delay?timeout=3000&url=' + url_encode(test_url);
+			push(h_pg, {
+				sel: sel,
+				h: popen(CURL + ' -s -m 4' + st._hdr_cfg + ' ' + sh_quote(req_url), 'r')
+			});
 		}
-		if (!r) {
-			let fb = popen(CURL + " -4 -s -m 4 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' http://members.3322.org/dyndns/getip", 'r');
-			if (fb) {
-				let out = read_pipe(fb, 1024);
-				let rc = fb.close();
-				if (rc === 0) {
-					let p = parse_time_tail(out);
-					if (match(p.body, RE_IPV4)) {
-						let geo = '';
-						let hg = popen(CURL + " -4 -s -m 3 'http://ip-api.com/json/" + p.body + "?fields=status,country,city,isp&lang=zh-CN'", 'r');
-						if (hg) {
-							let gout = read_pipe(hg, 4096);
-							let grc = hg.close();
-							let gj = (grc === 0) ? safe_json(gout) : null;
-							if (gj && gj.status == 'success') {
-								let gp = [];
-								if (gj.country) push(gp, gj.country);
-								if (gj.city && gj.city != gj.country) push(gp, gj.city);
-								if (gj.isp) push(gp, gj.isp);
-								geo = join(' ', gp);
+	}
+
+	// Probe each active uplink (wan, wwan, ...) directly via interface/mwan3 wrapper
+	if (do_ifaces) {
+		for (let u in uplinks) {
+			if (iface_only != null && u.iface != iface_only)
+				continue;
+			let ifn = u.iface;
+			let prefix = iface_curl_cmd(u);
+			let r = null;
+			let p1 = popen(prefix + " -4 -s -m 4 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' http://myip.ipip.net", 'r');
+			if (p1) {
+				let out = read_pipe(p1, 8192);
+				let rc = p1.close();
+				if (rc === 0)
+					r = parse_cn_ipip(out);
+			}
+			if (!r) {
+				let urls = [ 'http://ip.3322.net', 'http://v4.ident.me' ];
+				for (let u2 in urls) {
+					let p2 = popen(prefix + " -4 -s -m 4 -w '\\n__VANTAGE_TIME:%{time_starttransfer}' " + u2, 'r');
+					if (p2) {
+						let out = read_pipe(p2, 1024);
+						let rc = p2.close();
+						if (rc === 0) {
+							let pt = parse_time_tail(out);
+							if (match(pt.body, RE_IPV4)) {
+								let old_geo = (cached.ifaces[ifn]?.ip == pt.body && length(cached.ifaces[ifn]?.geo || '') > 0)
+									? cached.ifaces[ifn].geo
+									: lookup_cn_geo(pt.body);
+								r = { ok: true, ip: pt.body, geo: old_geo, ms: pt.ms };
+								break;
 							}
 						}
-						r = { ok: true, ip: p.body, geo: geo, ms: p.ms };
 					}
 				}
 			}
+			cached.ifaces[ifn] = r ? {
+				ok: true,
+				iface: ifn,
+				dev: u.dev,
+				ip: r.ip,
+				geo: r.geo,
+				ms: r.ms
+			} : { ok: false, iface: ifn, dev: u.dev, ip: null, geo: null, ms: null };
 		}
-		cached.cn = r || { ok: false, ip: null, geo: null, ms: null };
+		if (iface_only == null) {
+			let active_names = map(uplinks, function(u) { return u.iface; });
+			for (let k in keys(cached.ifaces)) {
+				if (index(active_names, k) < 0)
+					delete cached.ifaces[k];
+			}
+		}
 	}
 
 	if (do_ov) {
@@ -401,32 +653,37 @@ function run_checks(target, st) {
 		}
 	}
 
+	if (do_pg) {
+		for (let item in h_pg) {
+			let dms = null;
+			if (item.h) {
+				let out = read_pipe(item.h, 1024);
+				let rc = item.h.close();
+				let j = (rc === 0) ? safe_json(out) : null;
+				if (j && type(j.delay) == 'int' && j.delay > 0)
+					dms = j.delay;
+			}
+			cached.delays[item.sel.selector] = { now: item.sel.now, ms: dms };
+		}
+	}
+
 	if (do_bd) {
 		let out = h_bd ? read_pipe(h_bd, 256) : '';
 		let rc = h_bd ? h_bd.close() : 1;
-		cached.probes ??= {};
 		cached.probes.baidu = (rc === 0) ? parse_probe(out, false) : { ok: false, code: 0, ms: null };
 	}
 	if (do_gg) {
 		let out = h_gg ? read_pipe(h_gg, 256) : '';
 		let rc = h_gg ? h_gg.close() : 1;
-		cached.probes ??= {};
 		cached.probes.google = (rc === 0) ? parse_probe(out, true) : { ok: false, code: 0, ms: null };
 	}
 	if (do_gh) {
 		let out = h_gh ? read_pipe(h_gh, 256) : '';
 		let rc = h_gh ? h_gh.close() : 1;
-		cached.probes ??= {};
 		cached.probes.github = (rc === 0) ? parse_probe(out, false) : { ok: false, code: 0, ms: null };
 	}
 
-	if (cached.cn?.ok && cached.overseas?.ok && cached.cn.ip && cached.overseas.ip)
-		cached.split = (cached.cn.ip != cached.overseas.ip) ? 'split' : 'same';
-	else if (cached.cn?.ok || cached.overseas?.ok)
-		cached.split = 'partial';
-	else
-		cached.split = 'unknown';
-
+	apply_split_flags(cached);
 	cached.at = time();
 	cached.age_s = 0;
 	cached.stale = false;
@@ -439,7 +696,7 @@ function run_checks(target, st) {
 		available: st.available,
 		has_curl: st.has_curl,
 		proxyguard: st.proxyguard,
-		selectors: st.selectors,
+		selectors: merge_selector_delays(st.selectors, cached),
 		checks: cached
 	};
 }
@@ -452,7 +709,7 @@ function read_stdin_args() {
 if (ARGV[0] == 'list') {
 	print('{ "status": {}, "check": { "target": "str" } }\n');
 } else if (ARGV[0] == 'call' && ARGV[1] == 'status') {
-	let st = read_proxyguard_state();
+	let st = read_state();
 	let checking = false;
 	if (dir_ok()) {
 		let lock = open(LOCK_FILE, 'a', 0600);
@@ -461,22 +718,26 @@ if (ARGV[0] == 'list') {
 			lock.close();
 		}
 	}
+	let c = read_cache();
+	if (c)
+		apply_split_flags(c);
 	print(sprintf('%J', {
 		v: 1,
 		available: st.available,
 		has_curl: st.has_curl,
 		proxyguard: st.proxyguard,
-		selectors: st.selectors,
+		selectors: merge_selector_delays(st.selectors, c),
 		checking: checking,
-		checks: read_cache()
+		checks: c
 	}), '\n');
 } else if (ARGV[0] == 'call' && ARGV[1] == 'check') {
 	let args = read_stdin_args();
 	let target = (type(args.target) == 'string' && length(args.target) > 0) ? args.target : 'all';
-	if (index(ALLOWED_TARGETS, target) < 0) {
+	let valid_iface = (substr(target, 0, 6) == 'iface:' && match(substr(target, 6), RE_IFACE));
+	if (index(ALLOWED_TARGETS, target) < 0 && !valid_iface) {
 		print(sprintf('%J', { v: 1, error: 'bad_target' }), '\n');
 	} else {
-		let st = read_proxyguard_state();
+		let st = read_state();
 		print(sprintf('%J', run_checks(target, st)), '\n');
 	}
 }
